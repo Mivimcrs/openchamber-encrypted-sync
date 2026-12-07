@@ -1,5 +1,14 @@
 # 更新日志
 
+## 0.2.8 — 2026-12-08
+
+修掉「同步永久失败：Maximum call stack size exceeded」（2026-11-28 起，提交链超过递归上限后每轮同步必炸）：
+
+- **`mergeRemote` 递归改迭代**：提交链是每次同步追加一条的线性长链，递归版深度 = 提交总数（实测 5200+ 在宿主环境撞栈）。改显式栈遍历，行为等价，5 万深度实测不爆栈。
+- **收尾统一提交**：`doSync` 多轮预算循环里每轮曾各产生一个提交，一次任务 90 轮就 +90 个提交，链越顶越快。改为中间轮 `deferCommit`，收尾统一提交一次；暂缓记录落盘 `pending-commit.json`，进程中断后下次启动补交（实战验证过 3 次）。
+- **空记录防护**：`planSync` 遇到远端记录缺失（坏提交被跳过）或历史空提交项（record 为 null）不再生成 `record: null` 的 apply 项——本机有内容就重传修复，否则保持现状；`mergeRemote` 过滤空记录，不再触发 `Cannot read properties of null (reading 'hash')`。
+- **测试**：新增 `tests/engine.test.mjs`（爆栈回归 + 空记录语义 + 分叉/缺失提交行为）。
+
 ## 0.2.7 — 2026-11-20
 
 修掉「点同步 20 秒后报 `Host did not answer in time.`」：不是同步失败，是被宿主掐死。

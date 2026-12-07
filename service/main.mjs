@@ -496,7 +496,39 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
       autoMerged: new Map(), autoPicked: new Map(), failed: new Map(),
     };
     let rounds = 0, last = null, pending = [];
+    let pendingRecords = null;   // 中间轮暂缓的待提交记录，收尾轮统一提交
+    let pendingHeads = null;     // 暂缓提交轮次所基于的 heads
+    // 崩溃安全：暂缓的提交先落盘，进程中断后下次同步启动时补交，已上传对象不丢。
+    const pendingCommitFile = path.join(dataDir, 'pending-commit.json');
+    const flushPendingCommit = async reason => {
+      if (!pendingRecords || !Object.keys(pendingRecords).length) return;
+      try {
+        const store = storageOf();
+        const eng = await buildEngine();
+        eng.vault.store = store;
+        const finalCommit = await eng.vault.commit(pendingRecords, pendingHeads || []);
+        if (last) {
+          last.commit = finalCommit;
+          last.heads = [...(pendingHeads || []), finalCommit.id];
+        }
+        await log(`收尾统一提交（${reason}）：${Object.keys(pendingRecords).length} 条记录 ${rounds} 轮合成 1 个提交`);
+        pendingRecords = null;
+        pendingHeads = null;
+        await fs.rm(pendingCommitFile, { force: true });
+      } catch (e) {
+        // 落盘的暂缓记录保留，下次同步启动时重试
+        await log(`收尾提交失败：${e.message}（已落盘，下次同步补交）`);
+      }
+    };
     try {
+      // 上次中断留下的暂缓提交先补进链，再开始本轮
+      const leftover = await readJSON(pendingCommitFile, null);
+      if (leftover?.records && Object.keys(leftover.records).length) {
+        pendingRecords = leftover.records;
+        pendingHeads = leftover.heads || null;
+        rounds = 0;
+        await flushPendingCommit('补上次中断');
+      }
       // 网盘按需下载可能慢到分钟级，单轮只做一部分就收尾提交，
       // 后续轮次接着做；基线只为真正落地的项推进，中断不丢进度。
       while (true) {
@@ -514,6 +546,9 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
           preferRemote: Boolean(join),
           autoResolve: autoResolve ?? true,
           budget: { deadline: Date.now() + PASS_MS, maxBytes: PASS_BYTES, maxObjects: PASS_OBJECTS, objectCapMs: 90000 },
+          // 每轮都不提交，收尾统一提交一次：否则一次任务几十轮就生成几十个提交，
+          // 提交链被顶到递归上限（2026-11 起真实发生过，5200+ 提交撞栈后同步永久失败）。
+          deferCommit: true,
           onProgress: info => {
             if (!job) return;
             job.phase = info.phase;
@@ -523,6 +558,11 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
             try { onProgress?.(info); } catch { /* 进度回调失败不影响同步 */ }
           },
         });
+        if (last.pendingRecords) {
+          pendingRecords = { ...(pendingRecords || {}), ...last.pendingRecords };
+          pendingHeads = last.heads;
+          await writeJSON(pendingCommitFile, { records: pendingRecords, heads: pendingHeads });
+        }
         for (const key of last.applied) totals.applied.add(key);
         for (const key of last.pushed) totals.pushed.add(key);
         for (const key of last.archived || []) totals.archived.add(key);
@@ -535,6 +575,9 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
         if (job) { job.phase = 'wait'; job.updatedAt = Date.now(); }
         await sleep(rounds < 3 ? 3000 : 15000);
       }
+
+      // 收尾统一提交：中间轮暂缓的 records 在这里一次提交进链
+      await flushPendingCommit('收尾');
 
       lastError = '';
       const watching = pending.length + (last?.missingCommits || []).length;
@@ -571,6 +614,8 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
     } catch (e) {
       lastError = e.message;
       await log(`同步失败：${e.message}`);
+      // 失败路径也尝试把暂缓记录提交上去：对象已上传，丢了就要等下次全量推送
+      try { await flushPendingCommit('失败路径'); } catch { /* 已落盘，下次同步补交 */ }
       throw e;
     } finally { busy = null; }
   })();

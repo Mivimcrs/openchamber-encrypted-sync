@@ -1,6 +1,6 @@
 {
   "name": "openchamber-encrypted-sync",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "private": true,
   "type": "module",
   "description": "加密同步：多设备之间增量同步 OpenChamber 的会话、设置与扩展，内容端到端加密，支持文件夹 / WebDAV / S3 / GitHub 私有仓库。",

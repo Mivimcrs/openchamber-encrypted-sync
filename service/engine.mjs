@@ -17,9 +17,20 @@ export function planSync({ baseline = {}, local = {}, remote = {}, autoDelete = 
   const push = [], apply = [], conflicts = [], deletions = [], cleanup = [];
   for (const key of keys) {
     safeKey(key);
-    const base = baseline[key] || null, mine = local[key] || null, theirs = remote[key] || null;
+    const base = baseline[key] || null, mine = local[key] || null;
+    // 历史版本写入过 record 为 null 的空提交项（曾让 /preview 崩掉）：
+    // 空远端记录不携带任何内容，按「云端没有这个键」处理，绝不能进 apply/push 让引擎读 null.hash。
+    let theirs = remote[key] || null;
+    if (theirs && !theirs.hash && !theirs.deleted) theirs = null;
     const localChanged = !same(mine, base), remoteChanged = !same(theirs, base);
     if (!localChanged && !remoteChanged) continue;
+
+    // 远端丢了这条记录（坏提交会被 loadCommits 静默跳过，它的键就从 remote 里消失）：
+    // 不能下发空对象（引擎会在 record.hash 处崩掉）；本机有内容就重传修复，否则保持现状。
+    if (!theirs && base) {
+      if (mine && !mine.deleted) push.push({ key, record: mine });
+      continue;
+    }
 
     // 删除类记录单独处理，避免“删除 vs 修改”被误判为并发冲突
     if (mine?.deleted && theirs?.deleted) { cleanup.push(key); continue; }
@@ -69,20 +80,24 @@ export function resolveConflict(conflict, choice, deviceId) {
 export function mergeRemote(commits, headIds) {
   const byId = new Map(commits.map(c => [c.id, c]));
   const seen = new Set(), order = [], missing = [];
-  const visit = id => {
-    if (seen.has(id)) return;
+  // 提交链是每次同步追加一条的线性长链（几千个很常见），递归版会撞栈上限：
+  // 改用显式栈的先序遍历，行为与递归版等价（记录合并按 updatedAt 比新旧，与遍历顺序无关）。
+  const stack = [...headIds];
+  while (stack.length) {
+    const id = stack.pop();
+    if (seen.has(id)) continue;
     seen.add(id);
     const c = byId.get(id);
     // 父提交还没落到本地（网盘/文件夹后端常见的新旧文件乱序到达）：
     // 当作边界停下，不阻塞其余可用记录；缺失的提交等它到达后自然并入。
-    if (!c) { missing.push(id); return; }
-    for (const p of c.parents || []) visit(p);
+    if (!c) { missing.push(id); continue; }
+    for (let i = (c.parents || []).length - 1; i >= 0; i--) stack.push(c.parents[i]);
     order.push(c);
-  };
-  for (const id of headIds) visit(id);
+  }
   const records = {};
   for (const c of order) for (const [key, rec] of Object.entries(c.records || {})) {
     safeKey(key);
+    if (!rec) continue; // 历史坏提交里的空记录不进合并结果
     if (newer(rec, records[key])) records[key] = rec;
   }
   return { records, order, missing: [...new Set(missing)] };
@@ -177,7 +192,7 @@ export class SyncEngine {
     const plan = planSync({ baseline: keep(state.baseline), local, remote: keep(merged.records), autoDelete });
     return { state, local, remote: merged.records, heads, commits, plan, missingCommits: merged.missing };
   }
-  async run({ autoDelete = false, conflictChoices = {}, deletionChoices = {}, localDeletionChoices = {}, preferRemote = false, autoResolve = false, skipKeys = [], budget = {}, onProgress = null } = {}) {
+  async run({ autoDelete = false, conflictChoices = {}, deletionChoices = {}, localDeletionChoices = {}, preferRemote = false, autoResolve = false, skipKeys = [], budget = {}, deferCommit = false, onProgress = null } = {}) {
     const { state, local, remote, heads, plan, missingCommits } = await this.preview({ autoDelete });
     if (skipKeys.length) {
       const skip = new Set(skipKeys);
@@ -205,6 +220,10 @@ export class SyncEngine {
       deferredDetails.push({ key, reason: reason || 'unknown' });
     };
     const report = (phase, done, total) => { try { onProgress?.({ phase, done, total }); } catch { /* 进度上报失败不影响同步 */ } };
+
+    // 双保险：空远端记录不进 apply，标记挂起而不是在 record.hash 上崩掉
+    for (const item of plan.apply) if (!item.record) defer(item.key, 'empty-remote-record');
+    plan.apply = plan.apply.filter(item => Boolean(item.record));
 
     // 小对象先落地：网盘慢的时候也能持续推进，13 MB 的会话排到最后
     if (this.hydrator?.sizeOf) {
@@ -390,7 +409,9 @@ export class SyncEngine {
       records[key] = record;
       pushed.push(key);
     }
-    const commit = Object.keys(records).length ? await this.vault.commit(records, heads) : null;
+    // 有预算剩余（后面还有下一轮）时先不提交，把 records 带回去在收尾轮统一提交，
+    // 避免一次任务几十轮就生成几十个提交、把提交链顶到爆栈。
+    const commit = Object.keys(records).length && !deferCommit ? await this.vault.commit(records, heads) : null;
     const failedKeys = new Set(failed.map(f => f.key));
     for (const { key, record } of plan.apply) if (!deferred.includes(key) && !failedKeys.has(key)) state.baseline[key] = record;
     for (const { key, record } of plan.push) state.baseline[key] = record;
@@ -401,7 +422,7 @@ export class SyncEngine {
       state.pendingDeletions = (state.pendingDeletions || []).filter(key => !cleaned.has(key));
     }
     state.lastSyncAt = this.now();
-    state.remoteUpdatedAt = Math.max(state.remoteUpdatedAt || 0, ...Object.values(remote).map(r => r.updatedAt || 0), 0);
+    state.remoteUpdatedAt = Math.max(state.remoteUpdatedAt || 0, ...Object.values(remote).map(r => r?.updatedAt || 0), 0);
     await this.vault.saveState(state);
     report('done', applyTotal, applyTotal);
     const more = deferredDetails.some(item => item.reason === 'budget');
@@ -410,6 +431,8 @@ export class SyncEngine {
       applied, pushed, deferred, deferredDetails, missingCommits, conflicts: plan.conflicts, deletions: plan.deletions,
       autoMerged, autoPicked, archived: kept, failed, commit,
       heads: commit ? [...heads, commit.id] : heads,
+      // 暂缓提交时把待提交记录带回去，收尾轮由 doSync 统一提交
+      pendingRecords: deferCommit ? records : null,
       more,
       pendingDownloads: waiting.map(item => ({ key: item.key, reason: item.reason })),
     };
