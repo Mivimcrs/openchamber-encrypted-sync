@@ -44,14 +44,16 @@ export function planSync({ baseline = {}, local = {}, remote = {}, autoDelete = 
       continue;
     }
     if (theirs?.deleted) {
-      // 本机改过、云端删了：保留本机内容并重新上传
-      if (localChanged) { push.push({ key, record: mine, reason: 'local-wins-over-delete' }); continue; }
+      // 本机改过、云端删了：保留本机内容并重新上传（本机暂缺时不能推空记录，按待确认删除处理）
+      if (localChanged && mine) { push.push({ key, record: mine, reason: 'local-wins-over-delete' }); continue; }
       deletions.push({ key, action: autoDelete ? 'apply-delete' : 'hold', record: theirs });
       continue;
     }
 
     if (localChanged && remoteChanged) {
       if (same(mine, theirs)) continue;
+      // 本机暂缺内容（如会话导出临时失败）：以云端为准下发，不生成空推送项
+      if (!mine) { apply.push({ key, record: theirs }); continue; }
       if (same(mine, base)) { apply.push({ key, record: theirs }); continue; }
       if (same(theirs, base)) { push.push({ key, record: mine }); continue; }
       const winner = compare(mine, theirs) > 0 ? mine : theirs;
@@ -59,7 +61,8 @@ export function planSync({ baseline = {}, local = {}, remote = {}, autoDelete = 
       continue;
     }
     if (remoteChanged) { apply.push({ key, record: theirs }); continue; }
-    push.push({ key, record: mine });
+    // 本机暂缺且远端没变：跳过，不把 record 为 null 的空项塞进 push（会在 putObject 处崩）
+    if (mine) push.push({ key, record: mine });
   }
   return { push, apply, conflicts, deletions, cleanup };
 }
@@ -458,4 +461,41 @@ export class SyncEngine {
     }
     return { reuploaded, failed };
   }
+}
+
+// 0.2.9 A1：more 循环的停止判据（纯函数，可单测）。
+// 「落地」（applied+pushed）与「网盘下载字节增长」都算进展；连续 2 轮毫无进展
+// 说明剩下的工作当前追不上（网盘停摆 / 远端缺件），停止空转，状态交给积压展示。
+export function moreLoopGuard({ landed = 0, hydratedBytes = 0, prevBytes = 0, stalledRounds = 0 } = {}) {
+  const progressed = landed > 0 || hydratedBytes > prevBytes;
+  const nextRounds = progressed ? 0 : stalledRounds + 1;
+  return {
+    progressed,
+    nextBytes: Math.max(prevBytes, hydratedBytes),
+    stalledRounds: nextRounds,
+    stop: nextRounds >= 2,
+  };
+}
+
+// 0.2.9 B1：跨轮累计进度的纯函数（可单测）。done/total 按去重键累计，不随单轮重置：
+// processed = 本轮真正处理过的（应用/上传/归档/删除/写入失败），waiting = 挂起等下载的，
+// 冲突键未处理完也计入 total，这样 percent 才反映真实剩余工作量。
+export function accumulateProgress({ seen = new Set(), done = new Set(), last = {}, pendingDownloads = 0 } = {}) {
+  const processed = [
+    ...(last.applied || []),
+    ...(last.pushed || []),
+    ...(last.archived || []),
+    ...(last.deletions || []).map(d => d.key),
+    ...(last.failed || []).map(f => f.key),
+  ];
+  const waiting = [...(last.deferred || [])];
+  const conflictKeys = (last.conflicts || []).map(c => c.key);
+  for (const k of [...processed, ...waiting, ...conflictKeys]) seen.add(k);
+  for (const k of processed) done.add(k);
+  const total = seen.size, doneCount = done.size;
+  return {
+    seen, done, total, doneCount,
+    percent: total ? Math.min(100, Math.round(doneCount / total * 100)) : 0,
+    pendingDownloads,
+  };
 }

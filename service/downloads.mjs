@@ -29,6 +29,9 @@ export class Hydrator {
     this.waiters = [];
     this.persistTimer = null;
     this.loaded = false;
+    // 0.2.9 A1：跨轮单调递增的下载字节数（重试会重置单对象 bytes，这里只增不减），
+    // 给 more 循环的停止判据当「下载确实在动」的信号。
+    this.progressBytes = 0;
   }
 
   async load() {
@@ -78,6 +81,8 @@ export class Hydrator {
   }
 
   reasonOf(hash) { return this.items[hash]?.state || 'unknown'; }
+
+  bytesSum() { return this.progressBytes || 0; }
 
   summary() {
     const rows = Object.entries(this.items);
@@ -236,6 +241,7 @@ export class Hydrator {
           bytes += chunk.length;
           chunks.push(chunk);
           rec.bytes = bytes;
+          this.progressBytes += chunk.length;
           arm();
           this.touch(rec);
         });

@@ -1,13 +1,23 @@
 # 更新日志
 
+## 0.2.9 — 2026-12-08
+
+修掉「状态栏一直显示同步中」：不是死锁，是积压 341 个对象 × 单轮 6 个预算追不上，加上自动同步 60 秒无缝重启，job 一个接一个永远在跑。
+
+- **停止条件**：more 循环连续 2 轮零落地且网盘下载字节零增长时主动停止（`moreLoopGuard`），不再空转到 30 分钟上限；状态交给「待下载」积压展示。
+- **自动同步分级退避**：积压停滞收尾后，下一次自动同步推迟 5 分钟（正常仍 60 秒）。
+- **固定失败项治理**：写入失败（junction 拒绝等）与导出失败会话在 TTL 内不再进 plan、不计入 more 判定；本机暂缺时不再生成 `record` 为 null 的空推送项（会在 putObject 处崩）。
+- **同步进度条**：`/state` 的 `job` 增加 `progress {done, total, percent, pendingDownloads}`，done/total 按去重键跨轮累计，不随单轮重置；状态栏显示 `同步中 43%（156/364，待下载 N）`，空闲时显示「待下载 / 云端待同步」徽标；面板加真进度条（含网盘下载子进度），同步结束显示结果摘要。
+- **回归测试**：`moreLoopGuard` 停止判据、`accumulateProgress` 累计口径、planSync 空记录防护。
+
 ## 0.2.8 — 2026-12-08
 
-修掉「同步永久失败：Maximum call stack size exceeded」（2026-11-28 起，提交链超过递归上限后每轮同步必炸）：
+修掉「同步永久失败：Maximum call stack size exceeded」：提交链是每次同步追加一条的线性链，5200+ 提交时递归合并撞栈（宿主 ELECTRON_RUN_AS_NODE 栈更小），2026-11-28 起每轮必炸。
 
-- **`mergeRemote` 递归改迭代**：提交链是每次同步追加一条的线性长链，递归版深度 = 提交总数（实测 5200+ 在宿主环境撞栈）。改显式栈遍历，行为等价，5 万深度实测不爆栈。
-- **收尾统一提交**：`doSync` 多轮预算循环里每轮曾各产生一个提交，一次任务 90 轮就 +90 个提交，链越顶越快。改为中间轮 `deferCommit`，收尾统一提交一次；暂缓记录落盘 `pending-commit.json`，进程中断后下次启动补交（实战验证过 3 次）。
-- **空记录防护**：`planSync` 遇到远端记录缺失（坏提交被跳过）或历史空提交项（record 为 null）不再生成 `record: null` 的 apply 项——本机有内容就重传修复，否则保持现状；`mergeRemote` 过滤空记录，不再触发 `Cannot read properties of null (reading 'hash')`。
-- **测试**：新增 `tests/engine.test.mjs`（爆栈回归 + 空记录语义 + 分叉/缺失提交行为）。
+- `mergeRemote` 递归改显式栈迭代（5 万条链不爆栈，行为等价）。
+- `doSync` 中间轮 `deferCommit`，收尾统一提交，暂缓记录落盘 `pending-commit.json` 断电补交。
+- 远端记录缺失 / 历史空提交项不再生成空 apply 项：本机有内容就重传修复。
+- `spawn EINVAL`：PATH 上的 opencode 是 rustup 的 .cmd shim，Node ≥ 20.12 拒绝无 shell spawn；扩展配置里填 `cli` 绝对路径解决。
 
 ## 0.2.7 — 2026-11-20
 

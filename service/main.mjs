@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { Vault, SyncEngine, mergeRemote } from './engine.mjs';
+import { Vault, SyncEngine, mergeRemote, moreLoopGuard, accumulateProgress } from './engine.mjs';
 import { createStore } from './storage.mjs';
 import { newVault, unlockVault, seal, open, keyHash } from './crypto.mjs';
 import { readJSON, writeJSON, atomicWrite, safeKey, safePath } from './files.mjs';
@@ -40,6 +40,11 @@ const execFileAsync = promisify(execFile);
 // 导出失败缓存：避免失效会话每 15 秒重试一次
 const exportFailures = new Map();
 const FAILURE_TTL = 10 * 60 * 1000;
+// 0.2.9 A3：写入失败缓存（junction 拒绝、文件锁等每轮必挂的键），
+// TTL 内不再进 plan，也不拖慢 more 循环；写入成功即出列。
+const writeFailures = new Map();
+// 0.2.9 A2：自动同步退避截止时刻——上轮同步因积压停滞收尾时，推迟下一次自动同步
+let autoBackoffUntil = 0;
 const hashCache = new Map();
 
 const deviceId = createHash('sha256').update(`${process.env.COMPUTERNAME || 'device'}:${dataDir}`).digest('hex').slice(0, 40);
@@ -88,6 +93,8 @@ function jobView() {
     id: job.id, kind: job.kind, phase: job.phase, done: job.done, total: job.total,
     round: job.round || 0, running: job.running, startedAt: job.startedAt, updatedAt: job.updatedAt,
     error: job.error || '',
+    // 0.2.9 B1：跨轮累计进度（done/total 不随单轮重置），面板与状态栏用它画百分比
+    progress: job.progress || null,
   };
 }
 
@@ -339,6 +346,17 @@ async function buildEngine() {
       await deleteRestoredFile(key, config.directories);
     },
   });
+  // 0.2.9 A3：写入/删除失败记入 writeFailures（TTL 内不进 plan，不再每轮空转重试）
+  const noteWriteFail = (key, e) => writeFailures.set(key, { at: Date.now(), message: e?.message || String(e) });
+  const origWrite = engine.writeLocal.bind(engine), origDelete = engine.deleteLocal.bind(engine);
+  engine.writeLocal = async (key, data) => {
+    try { return await origWrite(key, data); }
+    catch (e) { noteWriteFail(key, e); throw e; }
+  };
+  engine.deleteLocal = async key => {
+    try { return await origDelete(key); }
+    catch (e) { noteWriteFail(key, e); throw e; }
+  };
   return engine;
 }
 
@@ -498,6 +516,9 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
     let rounds = 0, last = null, pending = [];
     let pendingRecords = null;   // 中间轮暂缓的待提交记录，收尾轮统一提交
     let pendingHeads = null;     // 暂缓提交轮次所基于的 heads
+    let stalledBacklog = false;  // 0.2.9 A1：因积压毫无进展而主动停循环
+    // 0.2.9 B1：跨轮累计进度的键集合（done/total 去重，不随单轮重置）
+    const seenKeys = new Set(), doneKeys = new Set();
     // 崩溃安全：暂缓的提交先落盘，进程中断后下次同步启动时补交，已上传对象不丢。
     const pendingCommitFile = path.join(dataDir, 'pending-commit.json');
     const flushPendingCommit = async reason => {
@@ -531,18 +552,23 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
       }
       // 网盘按需下载可能慢到分钟级，单轮只做一部分就收尾提交，
       // 后续轮次接着做；基线只为真正落地的项推进，中断不丢进度。
+      // 0.2.9 A1：字节基准取 job 启动时已累计的下载量，只看本轮有没有真实增长
+      let guard = { prevBytes: hydrator ? hydrator.bytesSum() : 0, stalledRounds: 0 };
       while (true) {
         rounds += 1;
         if (job) { job.round = rounds; job.phase = 'plan'; job.updatedAt = Date.now(); }
         const store = storageOf();
         const eng = await buildEngine();
         eng.vault.store = store;
+        // 0.2.9 A3：写入失败的键 TTL 内不再进 plan
+        const nowMs = Date.now();
+        for (const [k, v] of writeFailures) if (nowMs - v.at >= FAILURE_TTL) writeFailures.delete(k);
         last = await eng.run({
           autoDelete: autoDelete ?? config.auto.autoDelete,
           conflictChoices: conflictChoices || {},
           deletionChoices: deletionChoices || {},
           localDeletionChoices: localDeletionChoices || {},
-          skipKeys: Array.isArray(skipKeys) ? skipKeys : [],
+          skipKeys: [...(Array.isArray(skipKeys) ? skipKeys : []), ...writeFailures.keys()],
           preferRemote: Boolean(join),
           autoResolve: autoResolve ?? true,
           budget: { deadline: Date.now() + PASS_MS, maxBytes: PASS_BYTES, maxObjects: PASS_OBJECTS, objectCapMs: 90000 },
@@ -563,15 +589,33 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
           pendingHeads = last.heads;
           await writeJSON(pendingCommitFile, { records: pendingRecords, heads: pendingHeads });
         }
-        for (const key of last.applied) totals.applied.add(key);
+        for (const key of last.applied) { totals.applied.add(key); writeFailures.delete(key); }
         for (const key of last.pushed) totals.pushed.add(key);
         for (const key of last.archived || []) totals.archived.add(key);
         for (const item of last.autoMerged) totals.autoMerged.set(item.key, item);
         for (const item of last.autoPicked) totals.autoPicked.set(item.key, item);
         for (const item of last.failed || []) totals.failed.set(item.key, item);
         pending = last.pendingDownloads || [];
+        // 0.2.9 B1：跨轮累计进度写进 job，面板/状态栏据此显示百分比
+        const progress = accumulateProgress({
+          seen: seenKeys, done: doneKeys, last,
+          pendingDownloads: hydrator ? hydrator.summary().pending : 0,
+        });
+        if (job) {
+          job.progress = { done: progress.doneCount, total: progress.total, percent: progress.percent, pendingDownloads: progress.pendingDownloads };
+          job.updatedAt = Date.now();
+        }
         if (!last.more) break;
         if (Date.now() - startedAt > JOB_LIMIT_MS) break;
+        // 0.2.9 A1：连续两轮既没落地、网盘下载字节也不增长，停止空转，留给积压状态展示
+        const guardNext = moreLoopGuard({
+          landed: (last.applied.length + last.pushed.length),
+          hydratedBytes: hydrator ? hydrator.bytesSum() : 0,
+          prevBytes: guard.prevBytes,
+          stalledRounds: guard.stalledRounds,
+        });
+        if (guardNext.stop) { stalledBacklog = true; if (job) job.phase = 'stalled'; break; }
+        guard = { prevBytes: guardNext.nextBytes, stalledRounds: guardNext.stalledRounds };
         if (job) { job.phase = 'wait'; job.updatedAt = Date.now(); }
         await sleep(rounds < 3 ? 3000 : 15000);
       }
@@ -580,6 +624,11 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
       await flushPendingCommit('收尾');
 
       lastError = '';
+      // 0.2.9 A2：这轮因积压毫无进展而停 → 自动同步退避 5 分钟，别 60 秒后又空转一圈
+      if (stalledBacklog) {
+        autoBackoffUntil = Date.now() + 5 * 60_000;
+        await log(`本轮连续 2 轮无进展（积压 ${pending.length} 项待网盘下载），已停止循环，5 分钟后自动同步自动续传`);
+      }
       const watching = pending.length + (last?.missingCommits || []).length;
       lastResult = {
         at: Date.now(),
@@ -594,6 +643,7 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
         failed: totals.failed.size,
         rounds,
         pendingDownloads: pending.map(item => item.reason),
+        stalledBacklog,
       };
       const failures = [...totals.failed.values()];
       await log(`同步完成 应用 ${totals.applied.size} 上传 ${totals.pushed.size} 合并 ${totals.autoMerged.size} 自动取舍 ${totals.autoPicked.size} 归档 ${totals.archived.size} 冲突 ${(last?.conflicts || []).length}${failures.length ? ` 失败 ${failures.length}` : ''}${watching ? `，云端 ${watching} 项尚未到位` : ''}${rounds > 1 ? `（分 ${rounds} 轮）` : ''}`);
@@ -897,6 +947,8 @@ async function fingerprint() {
 const PERIODIC_SYNC_MS = 60000;
 setInterval(async () => {
   if (!config.auto.enabled || !vault || busy) return;
+  // 0.2.9 A2：上轮同步因积压停滞收尾时，退避到点之前不再自动开新 job
+  if (Date.now() < autoBackoffUntil) return;
   try {
     const next = await fingerprint();
     const changed = Boolean(signature) && next !== signature;

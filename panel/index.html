@@ -99,6 +99,15 @@
           <span id="statusBadge" class="badge">正在读取</span>
         </div>
         <div class="stats" id="stats"></div>
+        <div id="syncProgress" class="hidden">
+          <div class="row between" style="margin-bottom:3px">
+            <span id="syncProgressLabel" class="hint">同步中…</span>
+            <span id="syncProgressPending" class="hint"></span>
+          </div>
+          <div style="height:6px;border:1px solid var(--s-border);border-radius:3px;overflow:hidden;background:var(--s-subtle)">
+            <div id="syncProgressFill" style="height:100%;width:0%;background:var(--s-primary);transition:width .4s ease"></div>
+          </div>
+        </div>
         <div id="alert" class="hidden"></div>
         <div class="row">
           <button id="syncNow" class="primary">立即同步</button>
