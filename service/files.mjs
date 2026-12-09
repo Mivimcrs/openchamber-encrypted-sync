@@ -8,8 +8,19 @@ export async function readJSON(file, fallback) {
 export async function atomicWrite(file, value) {
   await fs.mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${randomId()}.tmp`;
-  try { await fs.writeFile(temp, value, { flag: 'wx', mode: 0o600 }); await fs.rename(temp, file); }
-  finally { await fs.rm(temp, { force: true }); }
+  try {
+    await fs.writeFile(temp, value, { flag: 'wx', mode: 0o600 });
+    // Windows 上杀毒/索引器会短暂锁住刚写过的目标文件，rename 撞上 EPERM/EACCES/EBUSY：
+    // 小退避重试几次，别让一次扫描把整轮同步打挂（2026-12-09 baseline.json 实际发生过）
+    const delays = [250, 750, 1500];
+    for (let i = 0; ; i++) {
+      try { await fs.rename(temp, file); break; }
+      catch (e) {
+        if (i >= delays.length || !['EPERM', 'EACCES', 'EBUSY'].includes(e?.code)) throw e;
+        await new Promise(resolve => setTimeout(resolve, delays[i]));
+      }
+    }
+  } finally { await fs.rm(temp, { force: true }); }
 }
 export const writeJSON = (file, data) => atomicWrite(file, JSON.stringify(data, null, 2));
 export function safeKey(key) {

@@ -76,7 +76,9 @@ let signature = '';
 // 长任务改造：请求立刻返回，真正干活留在后台，面板轮询 /state 看进度
 const PASS_MS = 120_000;
 const PASS_BYTES = 60 * 1024 * 1024;
-const PASS_OBJECTS = 6;
+// 0.2.10：6 个/轮配不动几百个对象的积压（291 个 queued 要磨几小时）。
+// 0.2.8 起中间轮不提交、收尾统一提交，放大配额是安全的；带宽仍由 60 MB 字节预算兜底。
+const PASS_OBJECTS = 48;
 const JOB_LIMIT_MS = 30 * 60 * 1000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -519,6 +521,9 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
     let stalledBacklog = false;  // 0.2.9 A1：因积压毫无进展而主动停循环
     // 0.2.9 B1：跨轮累计进度的键集合（done/total 去重，不随单轮重置）
     const seenKeys = new Set(), doneKeys = new Set();
+    // 0.2.10：跨 job 接续——自动同步 30 分钟到点重开后，百分比从上个 job 的终点继续，
+    // 不再从零回落。已完成的键在后续 job 不会重现（基线已推进），只有挂起键会重入 plan。
+    let carry = (lastResult && lastResult.progressFinal) || { done: 0, total: 0 };
     // 崩溃安全：暂缓的提交先落盘，进程中断后下次同步启动时补交，已上传对象不丢。
     const pendingCommitFile = path.join(dataDir, 'pending-commit.json');
     const flushPendingCommit = async reason => {
@@ -602,7 +607,13 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
           pendingDownloads: hydrator ? hydrator.summary().pending : 0,
         });
         if (job) {
-          job.progress = { done: progress.doneCount, total: progress.total, percent: progress.percent, pendingDownloads: progress.pendingDownloads };
+          const doneAll = carry.done + progress.doneCount;
+          const totalAll = Math.max(carry.total, carry.done + progress.total);
+          job.progress = {
+            done: doneAll, total: totalAll,
+            percent: totalAll ? Math.min(100, Math.round(doneAll / totalAll * 100)) : 0,
+            pendingDownloads: progress.pendingDownloads,
+          };
           job.updatedAt = Date.now();
         }
         if (!last.more) break;
@@ -644,6 +655,8 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
         rounds,
         pendingDownloads: pending.map(item => item.reason),
         stalledBacklog,
+        // 0.2.10：job 终点进度，下个自动同步 job 以此接续百分比
+        progressFinal: job?.progress ? { done: job.progress.done, total: job.progress.total } : null,
       };
       const failures = [...totals.failed.values()];
       await log(`同步完成 应用 ${totals.applied.size} 上传 ${totals.pushed.size} 合并 ${totals.autoMerged.size} 自动取舍 ${totals.autoPicked.size} 归档 ${totals.archived.size} 冲突 ${(last?.conflicts || []).length}${failures.length ? ` 失败 ${failures.length}` : ''}${watching ? `，云端 ${watching} 项尚未到位` : ''}${rounds > 1 ? `（分 ${rounds} 轮）` : ''}`);
