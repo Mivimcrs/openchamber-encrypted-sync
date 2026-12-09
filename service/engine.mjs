@@ -438,8 +438,20 @@ export class SyncEngine {
       pushed.push(conflict.key);
     }
     for (const { key, record } of plan.push) {
-      const stored = await this.vault.putObject(await this.readLocalData(key));
-      if (stored.hash !== record.hash) throw new Error(`本地内容在同步期间发生变化：${key}`);
+      let stored;
+      try { stored = await this.vault.putObject(await this.readLocalData(key)); }
+      catch (error) {
+        // 扫描之后文件没了/读不到（扩展的运行时状态文件很常见）：挂起这一条，下一轮重试。
+        // 单条易变文件绝不能把整轮同步打成「同步失败」。
+        defer(key, 'local-gone');
+        continue;
+      }
+      if (stored.hash !== record.hash) {
+        // 扫描后又被改写（live-tps 这类每分钟落盘状态文件的扩展）：本轮跳过，基线不推进，
+        // 下一轮用新内容重传。曾经这里的 throw 让整轮同步作废（2026-12-09 15:25 实际发生）。
+        defer(key, 'local-changed');
+        continue;
+      }
       records[key] = record;
       pushed.push(key);
     }

@@ -96,3 +96,36 @@ test('preview：读不到的提交计入 missingCommits，不会被当成「远�
   assert.deepEqual(missingCommits, [id(2)]);
   assert.equal(unreadableCommits.length, 1);
 });
+
+test('run：本机文件在扫描后被改写时本轮挂起该键，不打挂整轮同步', async () => {
+  const { vault, put } = makeVault();
+  put(commit(1, [], {}));
+  const engine = new SyncEngine({
+    vault,
+    readLocal: async () => ({ 'extensions/live-tps/state.json': { hash: 'h1', updatedAt: 5, deviceId: 'dev', deleted: false } }),
+    readLocalData: async () => Buffer.from('扫描后又被改过的内容'),
+    now: () => 1,
+  });
+  vault.putObject = async () => ({ hash: 'h2', size: 12 });
+  vault.commit = async () => ({ id: id(9) });
+  vault.saveState = async () => {};
+  const result = await engine.run({});
+  assert.deepEqual(result.deferred, ['extensions/live-tps/state.json']);
+  assert.equal(result.deferredDetails[0].reason, 'local-changed');
+  assert.equal(result.pushed.length, 0);
+});
+
+test('run：本机文件在扫描后被删除/读不到时同样只挂起该键', async () => {
+  const { vault, put } = makeVault();
+  put(commit(1, [], {}));
+  const engine = new SyncEngine({
+    vault,
+    readLocal: async () => ({ 'opencode/AGENTS.md': { hash: 'h1', updatedAt: 5, deviceId: 'dev', deleted: false } }),
+    readLocalData: async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+    now: () => 1,
+  });
+  vault.saveState = async () => {};
+  const result = await engine.run({});
+  assert.deepEqual(result.deferred, ['opencode/AGENTS.md']);
+  assert.equal(result.deferredDetails[0].reason, 'local-gone');
+});
