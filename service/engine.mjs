@@ -463,6 +463,15 @@ export class SyncEngine {
   }
 }
 
+// 0.2.11：自动同步空转退避判据（纯函数，可单测）。
+// 连续 0 落地的同步每来一轮就把下次的 stale 阈值拉长：base → 5×base → 15×base 封顶；
+// 任何实际进展（应用/上传/归档/合并/取舍）把连击清零，立即恢复 base 间隔。
+export function staleAfterMs(idleStreak = 0, baseMs = 60_000) {
+  if (idleStreak >= 4) return 15 * baseMs;
+  if (idleStreak >= 2) return 5 * baseMs;
+  return baseMs;
+}
+
 // 0.2.9 A1：more 循环的停止判据（纯函数，可单测）。
 // 「落地」（applied+pushed）与「网盘下载字节增长」都算进展；连续 2 轮毫无进展
 // 说明剩下的工作当前追不上（网盘停摆 / 远端缺件），停止空转，状态交给积压展示。

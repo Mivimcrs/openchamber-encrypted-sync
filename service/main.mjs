@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { Vault, SyncEngine, mergeRemote, moreLoopGuard, accumulateProgress } from './engine.mjs';
+import { Vault, SyncEngine, mergeRemote, moreLoopGuard, accumulateProgress, staleAfterMs } from './engine.mjs';
 import { createStore } from './storage.mjs';
 import { newVault, unlockVault, seal, open, keyHash } from './crypto.mjs';
 import { readJSON, writeJSON, atomicWrite, safeKey, safePath } from './files.mjs';
@@ -45,6 +45,8 @@ const FAILURE_TTL = 10 * 60 * 1000;
 const writeFailures = new Map();
 // 0.2.9 A2：自动同步退避截止时刻——上轮同步因积压停滞收尾时，推迟下一次自动同步
 let autoBackoffUntil = 0;
+// 0.2.11：连续「零落地」同步的连击数，驱动 stale 阈值 75s → 5min → 15min
+let idleStreak = 0;
 const hashCache = new Map();
 
 const deviceId = createHash('sha256').update(`${process.env.COMPUTERNAME || 'device'}:${dataDir}`).digest('hex').slice(0, 40);
@@ -660,6 +662,9 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
       };
       const failures = [...totals.failed.values()];
       await log(`同步完成 应用 ${totals.applied.size} 上传 ${totals.pushed.size} 合并 ${totals.autoMerged.size} 自动取舍 ${totals.autoPicked.size} 归档 ${totals.archived.size} 冲突 ${(last?.conflicts || []).length}${failures.length ? ` 失败 ${failures.length}` : ''}${watching ? `，云端 ${watching} 项尚未到位` : ''}${rounds > 1 ? `（分 ${rounds} 轮）` : ''}`);
+      // 0.2.11：零落地同步计入连击，把下次 auto-sync 的 stale 阈值拉长；有落地立即复位
+      const landed = totals.applied.size + totals.pushed.size + totals.archived.size + totals.autoMerged.size + totals.autoPicked.size;
+      idleStreak = landed > 0 ? 0 : idleStreak + 1;
       for (const item of failures) await log(`写入失败：${item.key} → ${item.message}`);
       for (const item of totals.autoPicked.values()) if (item.reason === 'remote-object-missing') await log(`冲突自动改判本机：${item.key}（远端对象缺失且记录已过期）`);
       for (const item of totals.autoMerged.values()) await log(`会话已合并：${item.key} 新增 ${item.added} 条，替换 ${item.replaced} 条`);
@@ -967,7 +972,8 @@ setInterval(async () => {
     const changed = Boolean(signature) && next !== signature;
     signature = next;
     const stateDoc = await readJSON(stateFile, null);
-    const stale = Date.now() - (stateDoc?.lastSyncAt || 0) >= PERIODIC_SYNC_MS;
+    // 0.2.11：stale 阈值随空转连击拉长（60s → 5min → 15min），本机有变化（changed）不受影响
+    const stale = Date.now() - (stateDoc?.lastSyncAt || 0) >= staleAfterMs(idleStreak, PERIODIC_SYNC_MS);
     if (!changed && !stale) return;
     const idleFor = Date.now() - (stateDoc?.lastSyncAt || 0);
     if (changed && idleFor < config.auto.idleMs) return;
