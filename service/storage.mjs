@@ -4,9 +4,50 @@ import { createHash, createHmac } from 'node:crypto';
 import { safeKey, safePath, atomicWrite } from './files.mjs';
 const hash = b => createHash('sha256').update(b).digest('hex');
 const hmac = (k, s) => createHmac('sha256', k).update(s).digest();
+
+// 0.2.12：网盘按需下载的占位文件（百度网盘 / OneDrive）在数据还没落地时，**读取阶段**会抛
+// 未映射的 Windows 错误——Node 只给出 `UNKNOWN: unknown error, read`，连路径都没有
+// （open 失败一定带路径，所以这类错误一眼看不出是哪个文件）。它是瞬时的：短退避重试通常
+// 就能读到；仍然失败时把存储键写进错误里，别再变成一条无线索的「同步失败」。
+const READ_RETRY_DELAYS = [150, 600, 1500];
+const READ_RETRY_CODES = new Set(['UNKNOWN', 'EBUSY', 'EAGAIN', 'EIO', 'EPERM', 'EACCES', 'ETIMEDOUT', 'ENOTREADY', 'EINTR']);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+export const readErrorOf = (error, key) => {
+  const detail = [error?.code, error?.syscall].filter(Boolean).join(', ') || error?.message || String(error);
+  const wrapped = new Error(`同步库读取失败：${key}（${detail}）`);
+  wrapped.code = error?.code;
+  wrapped.syscall = error?.syscall;
+  wrapped.storeKey = key;
+  wrapped.cause = error;
+  return wrapped;
+};
+
+// read() 是真正读数据的动作：ENOENT 原样交给调用方（表示“对象还没到”），其余瞬时错误重试。
+export async function readWithRetry(read, key, { delays = READ_RETRY_DELAYS } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (error?.code === 'ENOENT') throw error;
+      if (attempt >= delays.length || !READ_RETRY_CODES.has(error?.code)) throw readErrorOf(error, key);
+      await sleep(delays[attempt]);
+    }
+  }
+}
+
 export class FolderStore {
   constructor(root) { this.root = path.resolve(root); }
-  async get(key) { try { return await fs.readFile(await safePath(this.root, safeKey(key))); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } }
+  async get(key) {
+    const safe = safeKey(key);
+    const file = await safePath(this.root, safe);
+    try {
+      return await readWithRetry(() => fs.readFile(file), safe);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    }
+  }
   // 只确认文件在不在，不读内容：百度网盘的占位对象一读就会触发整包下载
   async exists(key) {
     try { await fs.stat(await safePath(this.root, safeKey(key))); return true; }

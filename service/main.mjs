@@ -490,8 +490,8 @@ async function preview() {
   if (!vault) throw new Error('同步库尚未解锁');
   const eng = await buildEngine();
   await loadExtensionNames();
-  const { plan, heads, missingCommits } = await eng.preview({ autoDelete: config.auto.autoDelete });
-  return { plan, heads, missingCommits };
+  const { plan, heads, missingCommits, unreadableCommits } = await eng.preview({ autoDelete: config.auto.autoDelete });
+  return { plan, heads, missingCommits, unreadableCommits };
 }
 
 function summarize(plan) {
@@ -523,6 +523,8 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
     let stalledBacklog = false;  // 0.2.9 A1：因积压毫无进展而主动停循环
     // 0.2.9 B1：跨轮累计进度的键集合（done/total 去重，不随单轮重置）
     const seenKeys = new Set(), doneKeys = new Set();
+    // 读不到的提交每个 job 只记一次日志，别让 100 轮刷满 sync.log
+    const loggedUnreadable = new Set();
     // 0.2.10：跨 job 接续——自动同步 30 分钟到点重开后，百分比从上个 job 的终点继续，
     // 不再从零回落。已完成的键在后续 job 不会重现（基线已推进），只有挂起键会重入 plan。
     let carry = (lastResult && lastResult.progressFinal) || { done: 0, total: 0 };
@@ -595,6 +597,13 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
           pendingRecords = { ...(pendingRecords || {}), ...last.pendingRecords };
           pendingHeads = last.heads;
           await writeJSON(pendingCommitFile, { records: pendingRecords, heads: pendingHeads });
+        }
+        // 提交读不到 = 网盘占位还没落地（或驱动抽风）。0.2.12 起它只让这一条挂起，
+        // 不再把整轮打成「同步失败」；写给现场留一条带文件名的线索。
+        for (const item of last.unreadableCommits || []) {
+          if (loggedUnreadable.has(item.key)) continue;
+          loggedUnreadable.add(item.key);
+          await log(`提交读取失败：${item.key}（${item.message}），本轮跳过，下一轮重试`);
         }
         for (const key of last.applied) { totals.applied.add(key); writeFailures.delete(key); }
         for (const key of last.pushed) totals.pushed.add(key);

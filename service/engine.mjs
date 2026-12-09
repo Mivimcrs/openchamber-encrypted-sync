@@ -109,9 +109,23 @@ export function mergeRemote(commits, headIds) {
 export class Vault {
   constructor({ store, key, deviceId, stateFile, readJSON, writeJSON, newVault, unlockVault }) {
     Object.assign(this, { store, key, deviceId, stateFile, readJSON, writeJSON, newVault, unlockVault });
+    // 提交文件是内容寻址、写一次就不再改的：按 id 缓存解密后的结果，
+    // 之后每轮只读新出现的文件（详见 loadCommits）。
+    this.commitCache = new Map();
+    this.commitStoreKey = '';
   }
   objectKey(hash) { return `objects/${hash.slice(0, 2)}/${hash}`; }
   commitKey(id) { return `commits/${id}.oc`; }
+  // 缓存只在存储位置不变时有效：同一台机器切到 WebDAV/S3 后旧缓存必须作废。
+  storeLocation() {
+    const store = this.store;
+    if (!store) return '';
+    if (store.root) return `folder:${store.root}`;
+    if (store.repo) return `github:${store.repo}@${store.branch}`;
+    if (store.base?.href) return `webdav:${store.base.href}`;
+    if (store.c?.endpoint) return `s3:${store.c.endpoint}/${store.c.bucket}`;
+    return store.constructor?.name || 'unknown';
+  }
   async state() {
     const s = await this.readJSON(this.stateFile, null);
     return s?.version === 1 ? s : { version: 1, baseline: {}, pendingDeletions: [], lastSyncAt: 0, remoteUpdatedAt: 0 };
@@ -156,20 +170,34 @@ export class Vault {
     this.key = await this.unlockVault(m, password);
     return m;
   }
+  // 每轮 preview 都会调用；提交只增不改，所以第一轮之后基本只读新文件。
+  // 单个提交读不到（网盘占位还没落地、驱动抽风）不再打断整轮同步：记进 unreadable 跳过，
+  // 它在链上的位置由 mergeRemote 当缺失边界处理，下一轮补上。
   async loadCommits() {
+    const storeKey = this.storeLocation();
+    if (storeKey !== this.commitStoreKey) { this.commitCache.clear(); this.commitStoreKey = storeKey; }
     const keys = (await this.store.list('commits')).filter(k => k.endsWith('.oc'));
     const commits = [];
+    const unreadable = [];
     for (const k of keys) {
-      const raw = await this.store.get(k);
-      if (!raw) continue;
       const id = k.slice(8, -3);
+      const cached = this.commitCache.get(id);
+      if (cached) { commits.push(cached); continue; }
+      let raw;
+      try { raw = await this.store.get(k); }
+      catch (error) { unreadable.push({ key: k, id, message: error?.message || String(error) }); continue; }
+      if (!raw) continue;
       let c;
       try { c = JSON.parse(open(this.key, raw, `commit:${id}`).toString()); } catch { continue; }
       if (c?.version !== 1 || c.id !== id || !/^[a-f0-9]{40}$/.test(c.id)) continue;
+      this.commitCache.set(id, c);
       commits.push(c);
     }
-    const heads = commits.map(c => c.id).filter(id => !commits.some(c => (c.parents || []).includes(id)));
-    return { commits, heads };
+    // 被别的提交引用过的不算头：先收集父引用，避免 5000+ 提交时 O(n²) 扫。
+    const referenced = new Set();
+    for (const c of commits) for (const p of c.parents || []) referenced.add(p);
+    const heads = commits.map(c => c.id).filter(id => !referenced.has(id));
+    return { commits, heads, unreadable };
   }
   async commit(records, parents) {
     const id = randomId();
@@ -190,13 +218,16 @@ export class SyncEngine {
       return Object.fromEntries(Object.entries(source || {}).filter(([key]) => !this.ignoreKey(key)));
     };
     const local = keep(await this.readLocal());
-    const { commits, heads } = await this.vault.loadCommits();
+    const { commits, heads, unreadable } = await this.vault.loadCommits();
     const merged = mergeRemote(commits, heads);
     const plan = planSync({ baseline: keep(state.baseline), local, remote: keep(merged.records), autoDelete });
-    return { state, local, remote: merged.records, heads, commits, plan, missingCommits: merged.missing };
+    // 读不到的提交本身也算「云端还没到位」：否则它若是链头，合并结果会静默停在旧状态，
+    // 看起来像「远端没有任何新东西」。两者并集交给上层展示与重试。
+    const missingCommits = [...new Set([...merged.missing, ...unreadable.map(item => item.id)])];
+    return { state, local, remote: merged.records, heads, commits, plan, missingCommits, unreadableCommits: unreadable };
   }
   async run({ autoDelete = false, conflictChoices = {}, deletionChoices = {}, localDeletionChoices = {}, preferRemote = false, autoResolve = false, skipKeys = [], budget = {}, deferCommit = false, onProgress = null } = {}) {
-    const { state, local, remote, heads, plan, missingCommits } = await this.preview({ autoDelete });
+    const { state, local, remote, heads, plan, missingCommits, unreadableCommits } = await this.preview({ autoDelete });
     if (skipKeys.length) {
       const skip = new Set(skipKeys);
       plan.apply = plan.apply.filter(item => !skip.has(item.key));
@@ -431,7 +462,7 @@ export class SyncEngine {
     const more = deferredDetails.some(item => item.reason === 'budget');
     const waiting = deferredDetails.filter(item => ['downloading', 'stalled', 'queued', 'missing'].includes(item.reason));
     return {
-      applied, pushed, deferred, deferredDetails, missingCommits, conflicts: plan.conflicts, deletions: plan.deletions,
+      applied, pushed, deferred, deferredDetails, missingCommits, unreadableCommits, conflicts: plan.conflicts, deletions: plan.deletions,
       autoMerged, autoPicked, archived: kept, failed, commit,
       heads: commit ? [...heads, commit.id] : heads,
       // 暂缓提交时把待提交记录带回去，收尾轮由 doSync 统一提交
