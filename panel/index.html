@@ -190,10 +190,10 @@
         <div class="checkline">
           <label class="inline"><input id="selSessions" type="checkbox" /> 聊天会话记录</label>
           <label class="inline"><input id="selSettings" type="checkbox" /> 软件设置</label>
-          <label class="inline"><input id="selExtensions" type="checkbox" /> OpenChamber 扩展</label>
+          <label class="inline"><input id="selExtensions" type="checkbox" disabled /> 扩展目录（已改由下方能力同步）</label>
           <label class="inline"><input id="selProviders" type="checkbox" /> 服务商与 API 凭据</label>
         </div>
-        <div class="hint">OpenCode 插件随“软件设置”一起同步（插件注册、技能、命令与插件开关）。聊天中的图片附件与项目源码不在同步范围。</div>
+        <div class="hint">扩展、插件、Skill 与 MCP 由下方「能力同步」单独部署；这里继续同步会话、通用设置与命令/代理文件。聊天中的图片附件与项目源码不在同步范围。</div>
         <label>目录映射（每行 <span class="mono">原路径=&gt;新路径</span>，用于另一台机器上恢复会话）
           <textarea id="mapDirs" placeholder="D:\Projects\A=>E:\Work\A"></textarea>
         </label>
@@ -221,6 +221,43 @@
         <div class="row"><button id="saveAuto" class="small">保存自动同步</button></div>
       </section>
 
+      <section id="capabilitySection">
+        <div class="row between">
+          <h2 style="margin:0">能力同步 · 扩展 / 插件 / Skill / MCP</h2>
+          <span id="capState" class="badge">读取中</span>
+        </div>
+        <div id="capHint" class="hint">从共享账本把四类能力按本机平台重建并验证；不复制缓存、依赖目录和密钥值。</div>
+        <div class="row">
+          <label class="grow">本机标签（设备例外用）<input id="capDevice" type="text" maxlength="64" /></label>
+          <button id="capSaveDevice" class="small">保存标签</button>
+        </div>
+        <div class="row">
+          <label class="inline"><input id="capAuto" type="checkbox" checked /> 定时拉取并修复能力</label>
+        </div>
+        <div class="row">
+          <button id="capCapture" class="small">采集本机能力</button>
+          <button id="capSync" class="small primary">拉取并应用</button>
+          <button id="capRefresh" class="small">刷新状态</button>
+        </div>
+        <div id="capMessage" class="hint"></div>
+        <ul id="capList" class="items"></ul>
+        <details>
+          <summary>能力密钥库（静态密钥单独加密，不进入能力账本）</summary>
+          <div class="row" style="margin-top:6px">
+            <span id="capSecretStatus" class="badge">未知</span>
+            <input id="capSecretPass" type="password" placeholder="密钥库口令（至少 12 位）" style="max-width:220px" />
+            <button id="capSecretCreate" class="small">创建密钥库</button>
+            <button id="capSecretUnlock" class="small">解锁</button>
+          </div>
+          <div class="row" style="margin-top:6px">
+            <input id="capSecretRef" type="text" placeholder="引用名，如 mcp:tools:env:API_KEY" style="max-width:260px" />
+            <input id="capSecretValue" type="password" placeholder="密钥值" style="max-width:200px" />
+            <button id="capSecretPut" class="small">保存密钥</button>
+          </div>
+          <div class="hint">MCP 的环境变量与请求头只保存名称；解锁后应用能力时才会把值写入本机配置。OAuth 登录与扩展权限仍需在本机确认。</div>
+        </details>
+      </section>
+
       <section id="diffSection" class="hidden">
         <div class="row between">
           <h2 style="margin:0">差异与冲突</h2>
@@ -242,5 +279,6 @@
       </details>
     </div>
     <script src="./main.js"></script>
+    <script src="./capabilities.js"></script>
   </body>
 </html>

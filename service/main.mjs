@@ -1,5 +1,6 @@
 import http from 'node:http';
 import path from 'node:path';
+import os from 'node:os';
 import * as fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -15,6 +16,14 @@ import { resolveCli, exportSessions, importSession, deleteSession, listSessions,
 import { protect, unprotect, dpapiAvailable } from './dpapi.mjs';
 import { safePreview, listBackups } from './preview.mjs';
 import { Hydrator } from './downloads.mjs';
+import { CapabilityManager } from './capabilities/manager.mjs';
+import { CapabilityRepo } from './capabilities/repo.mjs';
+import { CapabilitySecrets } from './capabilities/secrets.mjs';
+import { skillAdapter } from './capabilities/adapters/skill.mjs';
+import { mcpAdapter } from './capabilities/adapters/mcp.mjs';
+import { pluginAdapter } from './capabilities/adapters/plugin.mjs';
+import { extensionAdapter } from './capabilities/adapters/extension.mjs';
+import { isLegacyCapabilityKey } from './capabilities/ownership.mjs';
 
 const dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || path.join(process.cwd(), '.data');
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
@@ -26,6 +35,8 @@ const cacheDir = path.join(dataDir, 'cache', 'sessions');
 const backupDir = path.join(dataDir, 'backups');
 const zipDir = path.join(dataDir, 'zips');
 const logFile = path.join(dataDir, 'sync.log');
+const serviceStartedAt = Date.now();
+const capabilityStateFile = path.join(dataDir, 'capabilities-state.json');
 
 // 设备本地文件：只属于这台机器，绝不参与同步（含本机绝对路径 / 会话索引）
 const LOCAL_ONLY = new Set(['openchamber/sessions-directories.json', 'openchamber/extensions.json']);
@@ -60,6 +71,8 @@ const defaults = {
   fallbackDirectory: '',
   rememberKey: true,
   archiveImported: false,
+  deviceLabel: String(os.hostname() || 'this-pc').replace(/[^\p{L}\p{N}_.-]/gu, '-'),
+  capabilities: { auto: true },
 };
 let config = { ...defaults };
 let secrets = {};
@@ -74,6 +87,8 @@ let followUps = 0;
 let warnedNoCli = false;
 let lastChangeAt = 0;
 let signature = '';
+let capJob = null;
+let capSecretKey = null;
 
 // 长任务改造：请求立刻返回，真正干活留在后台，面板轮询 /state 看进度
 const PASS_MS = 120_000;
@@ -120,12 +135,77 @@ const log = async (message) => {
   try { await fs.appendFile(logFile, `${new Date().toISOString()} ${message}\n`); } catch { /* 日志失败不阻塞同步 */ }
 };
 
+function capJobView() {
+  if (!capJob) return null;
+  return { id: capJob.id, kind: capJob.kind, phase: capJob.phase, running: capJob.running, startedAt: capJob.startedAt, updatedAt: capJob.updatedAt, error: capJob.error || '', result: capJob.result || null };
+}
+
+function startCapJob(kind, task) {
+  if (capJob?.running) return false;
+  const id = createHash('sha256').update(`cap:${Date.now()}:${Math.random()}`).digest('hex').slice(0, 12);
+  const current = { id, kind, phase: 'running', startedAt: Date.now(), updatedAt: Date.now(), running: true, error: '', result: null };
+  capJob = current;
+  void Promise.resolve().then(task)
+    .then(result => { current.result = result ?? null; current.phase = 'done'; })
+    .catch(error => { current.error = error?.message || String(error); current.phase = 'failed'; void log(`能力任务失败：${current.error}`); })
+    .finally(() => { current.running = false; current.updatedAt = Date.now(); });
+  return true;
+}
+
+function capabilityPaths() {
+  const r = roots(config.directories);
+  return {
+    home: os.homedir(),
+    openchamber: r.openchamber,
+    opencode: r.opencode,
+    agents: process.env.OPENCHAMBER_CAP_AGENTS_DIR || path.join(os.homedir(), '.agents', 'skills'),
+  };
+}
+
+function capSecretVault() {
+  const vaultApi = new CapabilitySecrets(storageOf());
+  if (capSecretKey) vaultApi.setKey(capSecretKey);
+  return vaultApi;
+}
+
+function capManager() {
+  if (!vault) throw new Error('请先解锁同步库');
+  const repo = new CapabilityRepo({ store: storageOf(), key: vault.key });
+  return new CapabilityManager({
+    repo,
+    adapters: [skillAdapter, mcpAdapter, pluginAdapter, extensionAdapter],
+    stateFile: capabilityStateFile,
+    getPaths: async () => capabilityPaths(),
+    platform: process.platform,
+    deviceLabel: config.deviceLabel || defaults.deviceLabel,
+    bootAt: serviceStartedAt,
+    log: message => log(`[能力] ${message}`),
+    getSecret: async ref => {
+      if (!capSecretKey) return null;
+      try { return await capSecretVault().get(ref); }
+      catch (error) { await log(`[能力] 密钥读取失败：${ref}（${error.message}）`); return null; }
+    },
+  });
+}
+
+async function capState() {
+  const secretVault = capSecretVault();
+  const meta = await secretVault.meta().catch(() => null);
+  const secrets = { configured: Boolean(meta), unlocked: Boolean(capSecretKey) };
+  if (!vault) return { locked: true, deviceLabel: config.deviceLabel || defaults.deviceLabel, auto: config.capabilities?.auto !== false, job: capJobView(), secrets, rows: [], counts: {}, rev: 0 };
+  const manager = capManager();
+  const status = await manager.status();
+  return { ...status, deviceLabel: config.deviceLabel || defaults.deviceLabel, auto: config.capabilities?.auto !== false, job: capJobView(), secrets };
+}
+
 async function loadSecrets() {
   try {
     const raw = await fs.readFile(secretsFile);
     const text = dpapiAvailable() ? await unprotect(raw) : raw.toString('utf8');
     secrets = JSON.parse(text);
   } catch { secrets = {}; }
+  capSecretKey = typeof secrets.capSecretKey === 'string' && /^[A-Za-z0-9+/]{43}=?$/.test(secrets.capSecretKey) ? Buffer.from(secrets.capSecretKey, 'base64') : null;
+  if (capSecretKey?.length !== 32) capSecretKey = null;
 }
 async function saveSecrets() {
   const text = JSON.stringify(secrets);
@@ -134,7 +214,7 @@ async function saveSecrets() {
 }
 async function loadConfig() {
   const saved = await readJSON(configFile, null);
-  config = { ...defaults, ...(saved || {}), selection: { ...defaults.selection, ...(saved?.selection || {}) }, auto: { ...defaults.auto, ...(saved?.auto || {}) } };
+  config = { ...defaults, ...(saved || {}), selection: { ...defaults.selection, ...(saved?.selection || {}) }, auto: { ...defaults.auto, ...(saved?.auto || {}) }, capabilities: { ...defaults.capabilities, ...(saved?.capabilities || {}) } };
 }
 const saveConfig = () => writeJSON(configFile, config);
 
@@ -190,7 +270,8 @@ async function localRecords() {
       for (const id of failed) exportFailures.set(id, { at: now });
     }
   }
-  const entries = await collectFileKeys({ selection: config.selection, directories: config.directories, dataDir });
+  // 这几类已由能力层接管；旧同步若继续读，会把目标机 MCP 密钥上传到旧同步库。
+  const entries = (await collectFileKeys({ selection: config.selection, directories: config.directories, dataDir })).filter(entry => !isLegacyCapabilityKey(entry.key));
   const liveSessions = new Set(sessions.map(s => s.id));
   sessionInfo = new Map(sessions.map(s => [s.id, s]));
   const map = {};
@@ -214,6 +295,7 @@ async function localRecords() {
 
 function inScope(key) {
   if (key.startsWith('sessions/')) return Boolean(config.selection.sessions) && Boolean(cliPath());
+  if (isLegacyCapabilityKey(key)) return false;
   if (key.startsWith('extensions/')) return Boolean(config.selection.extensions);
   if (key.startsWith('secrets/')) return Boolean(config.selection.providers);
   if (key === 'opencode/opencode.json' && !config.selection.settings) return Boolean(config.selection.providers);
@@ -779,6 +861,12 @@ const routes = {
     if (b.fallbackDirectory !== undefined) config.fallbackDirectory = String(b.fallbackDirectory);
     if (b.rememberKey !== undefined) config.rememberKey = Boolean(b.rememberKey);
     if (b.archiveImported !== undefined) config.archiveImported = Boolean(b.archiveImported);
+    if (b.capabilities) config.capabilities = { ...config.capabilities, ...b.capabilities };
+    if (b.deviceLabel !== undefined) {
+      const label = String(b.deviceLabel).trim();
+      if (!/^[\p{L}\p{N}_.-]{1,64}$/u.test(label)) throw new Error('电脑标签只能是 1–64 个字母、数字、汉字、下划线、点或短横线');
+      config.deviceLabel = label;
+    }
     if (b.password) {
       const v = makeVault(storageOf());
       const meta = await v.meta();
@@ -798,13 +886,19 @@ const routes = {
     if (config.rememberKey) { secrets.vaultKey = v.key.toString('base64'); await saveSecrets(); }
     return state();
   },
-  'POST /lock': async () => { vault = null; secrets.vaultKey = undefined; hashCache.clear(); sessionInfo = new Map(); await saveSecrets(); return state(); },
+  'POST /lock': async () => { vault = null; secrets.vaultKey = undefined; capSecretKey = null; delete secrets.capSecretKey; hashCache.clear(); sessionInfo = new Map(); await saveSecrets(); return state(); },
   'POST /config': async b => {
     if (b.selection) config.selection = { ...config.selection, ...b.selection };
     if (b.auto) config.auto = { ...config.auto, ...b.auto };
     if (b.mapDirectories) config.mapDirectories = b.mapDirectories;
     if (b.fallbackDirectory !== undefined) config.fallbackDirectory = String(b.fallbackDirectory);
     if (b.archiveImported !== undefined) config.archiveImported = Boolean(b.archiveImported);
+    if (b.capabilities) config.capabilities = { ...config.capabilities, ...b.capabilities };
+    if (b.deviceLabel !== undefined) {
+      const label = String(b.deviceLabel).trim();
+      if (!/^[\p{L}\p{N}_.-]{1,64}$/u.test(label)) throw new Error('电脑标签只能是 1–64 个字母、数字、汉字、下划线、点或短横线');
+      config.deviceLabel = label;
+    }
     await saveConfig();
     return state();
   },
@@ -905,6 +999,68 @@ const routes = {
     startJob('join', () => doSync({ join: true }));
     return { started: true, job: jobView() };
   },
+  'GET /capabilities/state': () => capState(),
+  'POST /capabilities/capture': async () => {
+    if (!vault) throw new Error('请先解锁同步库');
+    if (capJob?.running) return { started: false, running: true, job: capJobView() };
+    startCapJob('capture', async () => {
+      const manager = capManager();
+      const captured = await manager.capture();
+      const applied = await manager.apply();
+      return { changed: captured.changed, problems: captured.problems, installed: applied.installed, failed: applied.failed };
+    });
+    return { started: true, job: capJobView() };
+  },
+  'POST /capabilities/sync': async () => {
+    if (!vault) throw new Error('请先解锁同步库');
+    if (capJob?.running) return { started: false, running: true, job: capJobView() };
+    startCapJob('apply', () => capManager().apply());
+    return { started: true, job: capJobView() };
+  },
+  'POST /capabilities/remove': async b => {
+    if (!vault) throw new Error('请先解锁同步库');
+    const id = String(b.id || '');
+    if (!id) throw new Error('缺少能力标识');
+    if (capJob?.running) return { started: false, running: true, job: capJobView() };
+    startCapJob('remove', async () => {
+      const manager = capManager();
+      await manager.removeCapability(id);
+      return manager.apply();
+    });
+    return { started: true, job: capJobView() };
+  },
+  'POST /capabilities/approve': async b => {
+    if (!vault) throw new Error('请先解锁同步库');
+    const id = String(b.id || '');
+    if (!id) throw new Error('缺少能力标识');
+    return capManager().approve(id);
+  },
+  'POST /capabilities/secrets/setup': async b => {
+    const vaultApi = capSecretVault();
+    await vaultApi.create(String(b.password || ''));
+    capSecretKey = vaultApi.key;
+    if (config.rememberKey) { secrets.capSecretKey = capSecretKey.toString('base64'); await saveSecrets(); }
+    return { ok: true, unlocked: true };
+  },
+  'POST /capabilities/secrets/unlock': async b => {
+    const vaultApi = capSecretVault();
+    await vaultApi.unlock(String(b.password || ''));
+    capSecretKey = vaultApi.key;
+    if (config.rememberKey) { secrets.capSecretKey = capSecretKey.toString('base64'); await saveSecrets(); }
+    return { ok: true, unlocked: true };
+  },
+  'POST /capabilities/secrets/put': async b => {
+    const vaultApi = capSecretVault();
+    const result = await vaultApi.put(String(b.ref || ''), String(b.value || ''));
+    if (vault && capSecretKey && !capJob?.running) startCapJob('secret-apply', () => capManager().apply());
+    return { ok: true, ref: result.ref };
+  },
+  'POST /capabilities/secrets/lock': async () => {
+    capSecretKey = null;
+    delete secrets.capSecretKey;
+    await saveSecrets();
+    return { ok: true, unlocked: false };
+  },
   'POST /sync': async b => {
     // 立刻返回，真正同步留在后台：宿主给 service 请求的硬上限就是 20 秒，
     // 网盘按需下载又可能是分钟级，同步等下去只会被宿主 abort 并连带杀掉服务。
@@ -950,6 +1106,14 @@ async function bootstrap() {
   }
   server.listen(port, '127.0.0.1', () => log(`服务已启动，端口 ${port}`));
 }
+
+// 能力层独立于旧文件同步：定时拉账本并修复受管能力，长安装与旧同步互不占用同一任务。
+const CAPABILITY_PERIODIC_MS = 5 * 60_000;
+const capabilityTimer = setInterval(() => {
+  if (config.capabilities?.auto === false || !vault || capJob?.running || busy) return;
+  startCapJob('auto', () => capManager().apply());
+}, CAPABILITY_PERIODIC_MS);
+capabilityTimer.unref?.();
 
 async function fingerprint() {
   const r = roots(config.directories);
