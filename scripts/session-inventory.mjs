@@ -130,7 +130,7 @@ const rows = [...sessions.values()].map(session => {
   const root = ancestorOf(session);
   const inherited = root.id !== session.id && strongRoots.has(root.id) && !hasStrongDirect(direct);
   const evidence = inherited ? [...direct, 'inherited-from-parent'] : direct;
-  const strong = hasStrongDirect(evidence);
+  const strong = hasStrongDirect(direct) || inherited;
   const review = !strong && evidence.some(item => item === 'cache-source-dir' || item === 'log-import-skipped' || item === 'native-remote-claim');
   return {
     ...session,

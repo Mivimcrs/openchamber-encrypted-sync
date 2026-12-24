@@ -1,6 +1,6 @@
 {
   "name": "openchamber-encrypted-sync",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "description": "加密同步：多设备之间增量同步 OpenChamber 通用设置与可选凭据，并把扩展、插件、Skill 与 MCP 作为可重建能力部署到各机器。",

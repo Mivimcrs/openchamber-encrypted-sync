@@ -86,7 +86,7 @@ git tag v0.2.7 && git push origin main --tags
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。最近的 0.4.0 停用了会话同步，把跨机会话交给 OpenChamber 原生 Machines；0.3.0 新增能力账本与四类能力适配器。
+见 [CHANGELOG.md](CHANGELOG.md)。最近的 0.4.1 修正了只读盘点脚本的继承候选判定；0.4.0 停用了会话同步，把跨机会话交给 OpenChamber 原生 Machines；0.3.0 新增能力账本与四类能力适配器。
 
 ## 许可
 
