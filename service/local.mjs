@@ -60,6 +60,9 @@ export async function collectFileKeys({ selection, directories }) {
     for (const dir of ['agents', 'commands', 'skills', 'plugins']) {
       for (const rel of await walkFiles(r.opencode, dir)) await add(r.opencode, rel, `opencode/${rel}`, 4 * 1024 * 1024);
     }
+    for (const rel of await walkFiles(r.openchamber, 'provider-logos')) {
+      await add(r.openchamber, rel, `openchamber/${rel}`, 8 * 1024 * 1024);
+    }
   }
   if (selection.extensions) {
     const base = path.join(r.openchamber, 'extensions');

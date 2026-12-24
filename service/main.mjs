@@ -10,6 +10,7 @@ import { createStore } from './storage.mjs';
 import { newVault, unlockVault, seal, open, keyHash } from './crypto.mjs';
 import { readJSON, writeJSON, atomicWrite, safeKey, safePath } from './files.mjs';
 import { SETTINGS_KEY, projectSettings, mergeSettings } from './settings-guard.mjs';
+import { staleProviderLogoFiles } from './provider-logos.mjs';
 import { collectFileKeys, fileAdapter, readLocalMap, writeRestoredFile, deleteRestoredFile, roots } from './local.mjs';
 import { protect, unprotect, dpapiAvailable } from './dpapi.mjs';
 import { safePreview, listBackups } from './preview.mjs';
@@ -274,6 +275,27 @@ function inScope(key) {
   return Boolean(config.selection.settings);
 }
 
+// 设置合并后，清理 provider-logos 里已被新设置替换或删除的旧徽标文件。
+// 只删除符合 OpenChamber 命名规则且不在 customProviderLogos 里的文件；先备份再删。
+async function pruneStaleProviderLogos(settingsRaw) {
+  let doc;
+  try { doc = JSON.parse(Buffer.isBuffer(settingsRaw) ? settingsRaw.toString('utf8') : String(settingsRaw)); } catch { return; }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return;
+  if (!Object.prototype.hasOwnProperty.call(doc, 'customProviderLogos')) return;
+  const logos = doc.customProviderLogos;
+  if (!logos || typeof logos !== 'object' || Array.isArray(logos)) return;
+  const dir = path.join(roots(config.directories).openchamber, 'provider-logos');
+  const names = await fs.readdir(dir).catch(() => []);
+  for (const name of staleProviderLogoFiles(names, logos)) {
+    const key = `openchamber/provider-logos/${name}`;
+    try { await backupFile(key, null); } catch (e) { await log(`旧徽标备份失败，暂不清理：${name}（${e.message}）`); continue; }
+    try {
+      await fs.rm(path.join(dir, name), { force: true });
+      await log(`已清理失效的提供商徽标：${name}`);
+    } catch (e) { await log(`旧徽标清理失败：${name}（${e.message}）`); }
+  }
+}
+
 async function buildEngine() {
   const store = storageOf();
   if (!vault) throw new Error('同步库尚未解锁');
@@ -317,6 +339,7 @@ async function buildEngine() {
         const localRaw = target ? await fs.readFile(target).catch(() => null) : null;
         const merged = mergeSettings({ localRaw, remoteRaw: data });
         await writeRestoredFile(key, Buffer.from(merged), config.directories);
+        await pruneStaleProviderLogos(merged);
         let kept = 0;
         try { const doc = JSON.parse(merged); if (Array.isArray(doc.projects)) kept = doc.projects.length; } catch { /* 合并不成 JSON 时只记 0 */ }
         await log(`设置已合并：保留本机项目 ${kept} 个`);

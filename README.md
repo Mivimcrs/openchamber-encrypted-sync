@@ -47,7 +47,7 @@ git tag v0.2.7 && git push origin main --tags
 
 | 类别 | 内容 | 说明 |
 |---|---|---|
-| 设置 | `settings.json`、`preferences.json`、分类、路由、`agents/`、`commands/` | 只同步共享键，项目登记与主目录保留本机 |
+| 设置 | `settings.json`、`preferences.json`、分类、路由、`agents/`、`commands/`、`provider-logos/` 徽标图片 | 只同步共享键，项目登记与主目录保留本机；徽标元数据与图片一起同步 |
 | 能力 | 扩展、插件、Skill、MCP | 不再复制安装目录，见「能力同步」；旧同步已交出这些路径 |
 | 凭据（可选） | `secrets/opencode-auth.json` | 默认关闭；与能力密钥库是两回事 |
 
@@ -86,7 +86,7 @@ git tag v0.2.7 && git push origin main --tags
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。最近的 0.4.1 修正了只读盘点脚本的继承候选判定；0.4.0 停用了会话同步，把跨机会话交给 OpenChamber 原生 Machines；0.3.0 新增能力账本与四类能力适配器。
+见 [CHANGELOG.md](CHANGELOG.md)。最近的 0.4.2 让提供商自定义徽标图片随设置同步；0.4.1 修正了只读盘点脚本的继承候选判定；0.4.0 停用了会话同步，把跨机会话交给 OpenChamber 原生 Machines；0.3.0 新增能力账本与四类能力适配器。
 
 ## 许可
 
