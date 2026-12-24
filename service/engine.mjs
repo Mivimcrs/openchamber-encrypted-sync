@@ -52,7 +52,7 @@ export function planSync({ baseline = {}, local = {}, remote = {}, autoDelete = 
 
     if (localChanged && remoteChanged) {
       if (same(mine, theirs)) continue;
-      // 本机暂缺内容（如会话导出临时失败）：以云端为准下发，不生成空推送项
+      // 本机暂缺内容：以云端为准下发，不生成空推送项
       if (!mine) { apply.push({ key, record: theirs }); continue; }
       if (same(mine, base)) { apply.push({ key, record: theirs }); continue; }
       if (same(theirs, base)) { push.push({ key, record: mine }); continue; }
@@ -208,8 +208,8 @@ export class Vault {
 }
 
 export class SyncEngine {
-  constructor({ vault, readLocal, readLocalData, writeLocal, deleteLocal, archiveLocal, mergeSession, ignoreKey, hydrator, now = Date.now }) {
-    Object.assign(this, { vault, readLocal, readLocalData, writeLocal, deleteLocal, archiveLocal, mergeSession, ignoreKey, hydrator, now });
+  constructor({ vault, readLocal, readLocalData, writeLocal, deleteLocal, ignoreKey, hydrator, now = Date.now }) {
+    Object.assign(this, { vault, readLocal, readLocalData, writeLocal, deleteLocal, ignoreKey, hydrator, now });
   }
   async preview({ autoDelete = false } = {}) {
     const state = await this.vault.state();
@@ -220,11 +220,12 @@ export class SyncEngine {
     const local = keep(await this.readLocal());
     const { commits, heads, unreadable } = await this.vault.loadCommits();
     const merged = mergeRemote(commits, heads);
-    const plan = planSync({ baseline: keep(state.baseline), local, remote: keep(merged.records), autoDelete });
+    const remote = keep(merged.records);
+    const plan = planSync({ baseline: keep(state.baseline), local, remote, autoDelete });
     // 读不到的提交本身也算「云端还没到位」：否则它若是链头，合并结果会静默停在旧状态，
     // 看起来像「远端没有任何新东西」。两者并集交给上层展示与重试。
     const missingCommits = [...new Set([...merged.missing, ...unreadable.map(item => item.id)])];
-    return { state, local, remote: merged.records, heads, commits, plan, missingCommits, unreadableCommits: unreadable };
+    return { state, local, remote, heads, commits, plan, missingCommits, unreadableCommits: unreadable };
   }
   async run({ autoDelete = false, conflictChoices = {}, deletionChoices = {}, localDeletionChoices = {}, preferRemote = false, autoResolve = false, skipKeys = [], budget = {}, deferCommit = false, onProgress = null } = {}) {
     const { state, local, remote, heads, plan, missingCommits, unreadableCommits } = await this.preview({ autoDelete });
@@ -237,7 +238,7 @@ export class SyncEngine {
       plan.cleanup = (plan.cleanup || []).filter(key => !skip.has(key));
     }
     if (preferRemote) for (const conflict of plan.conflicts) conflictChoices[conflict.key] = 'remote';
-    const applied = [], pushed = [], deferred = [], deferredDetails = [], records = {}, resolved = {}, autoMerged = [], autoPicked = [], kept = [];
+    const applied = [], pushed = [], deferred = [], deferredDetails = [], records = {}, resolved = {}, autoMerged = [], autoPicked = [];
 
     // 单轮预算：网盘按需下载可能慢到分钟级，一轮只做一部分，剩余留给下一轮，
     // 基线只为真正落地的项推进，所以中断也不会丢进度。
@@ -259,7 +260,7 @@ export class SyncEngine {
     for (const item of plan.apply) if (!item.record) defer(item.key, 'empty-remote-record');
     plan.apply = plan.apply.filter(item => Boolean(item.record));
 
-    // 小对象先落地：网盘慢的时候也能持续推进，13 MB 的会话排到最后
+    // 小对象先落地：网盘慢的时候也能持续推进，大对象排到最后
     if (this.hydrator?.sizeOf) {
       const sized = await Promise.all(plan.apply.map(async item => ({
         item,
@@ -298,12 +299,12 @@ export class SyncEngine {
       if (!pulled) continue;
       try { await applyOne(item, pulled.data); }
       catch (e) {
-        // 子会话比父会话先排到：挂起，等本轮父会话落地后再补
+        // 子文件比父文件先排到：挂起，等本轮父文件落地后再补
         if (e?.code === 'PARENT_MISSING') { queue.push({ ...item, data: pulled.data }); continue; }
         failed.push({ key: item.key, message: e?.message || String(e) });
       }
     }
-    // 每轮都会让更多父会话落地；三轮仍未就绪的（父在别的设备/尚未上传）留给下次同步。
+    // 每轮都会让更多父文件落地；三轮仍未就绪的（父在别的设备/尚未上传）留给下次同步。
     for (let round = 0; round < 3 && queue.length; round++) {
       const next = [];
       for (const item of queue) {
@@ -317,8 +318,8 @@ export class SyncEngine {
     }
     for (const { key, action, record } of plan.deletions) {
       if (action === 'apply-delete') {
-        if (this.archiveLocal && key.startsWith('sessions/')) { await this.archiveLocal(key, record); kept.push(key); }
-        else { await this.deleteLocal(key); applied.push(key); }
+        await this.deleteLocal(key);
+        applied.push(key);
         delete state.baseline[key];
       } else if (action === 'hold') {
         state.pendingDeletions = [...new Set([...(state.pendingDeletions || []), key])];
@@ -336,19 +337,13 @@ export class SyncEngine {
       }
     }
     for (const [key, choice] of Object.entries(deletionChoices)) {
+      if (this.ignoreKey?.(key)) continue;
       const rec = remote[key];
       if (!rec?.deleted) continue;
       if (choice === 'keep') {
         state.pendingDeletions = (state.pendingDeletions || []).filter(k => k !== key);
         const mine = local[key];
         if (mine) { await this.vault.putObject(await this.readLocalData(key)); records[key] = mine; pushed.push(key); }
-        continue;
-      }
-      if (choice === 'archive' && this.archiveLocal) {
-        await this.archiveLocal(key, rec);
-        delete state.baseline[key];
-        state.pendingDeletions = (state.pendingDeletions || []).filter(k => k !== key);
-        kept.push(key);
         continue;
       }
       if (choice !== 'delete') continue;
@@ -361,26 +356,6 @@ export class SyncEngine {
       const choice = conflictChoices[conflict.key];
       if (!choice && !autoResolve) continue;
       if (!choice && autoResolve && conflict.local && conflict.remote) {
-        // 会话：消息级并集，两边都不丢
-        if (conflict.key.startsWith('sessions/') && this.mergeSession) {
-          if (exhausted()) { defer(conflict.key, 'budget'); continue; }
-          const pulled = await pull(conflict.key, conflict.remote);
-          if (!pulled) continue;
-          try {
-            const mine = await this.readLocalData(conflict.key);
-            const merged = this.mergeSession(mine, pulled.data);
-            const data = Buffer.from(JSON.stringify(merged.payload));
-            const record = { hash: keyHash(this.vault.key, data), updatedAt: this.now(), deviceId: this.vault.deviceId, deleted: false };
-            const stored = await this.vault.putObject(data);
-            if (stored.hash !== record.hash) throw new Error('合并结果校验失败');
-            await this.writeLocal(conflict.key, data, record);
-            records[conflict.key] = record;
-            resolved[conflict.key] = record;
-            pushed.push(conflict.key);
-            autoMerged.push({ key: conflict.key, added: merged.added, replaced: merged.replaced });
-            continue;
-          } catch { /* 合并失败则退回人工选择，不覆盖任何一侧 */ }
-        }
         // 其他文件：较新的一方获胜，旧版已在写入前备份
         const remoteWins = compare(conflict.remote, conflict.local) > 0;
         if (remoteWins) {
@@ -475,7 +450,7 @@ export class SyncEngine {
     const waiting = deferredDetails.filter(item => ['downloading', 'stalled', 'queued', 'missing'].includes(item.reason));
     return {
       applied, pushed, deferred, deferredDetails, missingCommits, unreadableCommits, conflicts: plan.conflicts, deletions: plan.deletions,
-      autoMerged, autoPicked, archived: kept, failed, commit,
+      autoMerged, autoPicked, archived: [], failed, commit,
       heads: commit ? [...heads, commit.id] : heads,
       // 暂缓提交时把待提交记录带回去，收尾轮由 doSync 统一提交
       pendingRecords: deferCommit ? records : null,

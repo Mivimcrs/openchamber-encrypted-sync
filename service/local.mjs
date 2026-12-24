@@ -41,7 +41,7 @@ async function walkFiles(root, rel = '', out = []) {
   return out;
 }
 
-export async function collectFileKeys({ selection, directories, dataDir }) {
+export async function collectFileKeys({ selection, directories }) {
   const r = roots(directories);
   const keys = [];
   const add = async (root, rel, key, max = 8 * 1024 * 1024) => {
@@ -71,14 +71,6 @@ export async function collectFileKeys({ selection, directories, dataDir }) {
     await add(r.opencode, 'auth.json', 'secrets/opencode-auth.json');
     await add(r.opencode, 'opencode.json', 'opencode/opencode.json');
   }
-  if (selection.sessions) {
-    const cache = path.join(dataDir, 'cache', 'sessions');
-    for (const rel of await walkFiles(cache)) {
-      const file = path.join(cache, rel);
-      const stat = await fs.stat(file);
-      keys.push({ key: `sessions/${rel}`, file, size: stat.size, updatedAt: stat.mtimeMs });
-    }
-  }
   const seen = new Set();
   return keys.filter(k => !seen.has(k.key) && seen.add(k.key));
 }
@@ -95,10 +87,9 @@ export function fileAdapter({ key, file, directories }) {
   return { file, target };
 }
 
-export async function readLocalMap({ selection, directories, dataDir, deviceId, key }) {
+export async function readLocalMap({ selection, directories, deviceId, key }) {
   const records = {};
-  const state = await fs.readFile(path.join(dataDir, 'baseline.json'), 'utf8').then(JSON.parse).catch(() => ({ baseline: {} }));
-  const entries = await collectFileKeys({ selection, directories, dataDir });
+  const entries = await collectFileKeys({ selection, directories });
   for (const entry of entries) {
     const data = await fs.readFile(entry.file);
     records[entry.key] = { hash: keyHash(key, data), updatedAt: entry.updatedAt, deviceId, deleted: false };

@@ -6,15 +6,6 @@ export const MAX_SNIPPET = 4000;
 
 export async function safePreview(key, data) {
   if (key.startsWith('secrets/')) return { redacted: true, text: '凭据内容已加密，预览不显示。' };
-  if (key.startsWith('sessions/')) {
-    try {
-      const doc = JSON.parse(data.toString());
-      const title = String(doc?.info?.title || '');
-      const first = (doc?.messages || []).find(m => m?.text && !String(m.text).startsWith('<system-reminder>'));
-      const text = first ? String(first.text).replace(/\s+/g, ' ').slice(0, 600) : '';
-      return { redacted: false, title, text, messages: (doc?.messages || []).length };
-    } catch { return { redacted: false, text: '会话数据无法预览' }; }
-  }
   return { redacted: false, text: data.toString('utf8', 0, MAX_SNIPPET), truncated: data.length > MAX_SNIPPET };
 }
 

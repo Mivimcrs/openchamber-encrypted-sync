@@ -2,7 +2,6 @@ import http from 'node:http';
 import path from 'node:path';
 import os from 'node:os';
 import * as fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -12,7 +11,6 @@ import { newVault, unlockVault, seal, open, keyHash } from './crypto.mjs';
 import { readJSON, writeJSON, atomicWrite, safeKey, safePath } from './files.mjs';
 import { SETTINGS_KEY, projectSettings, mergeSettings } from './settings-guard.mjs';
 import { collectFileKeys, fileAdapter, readLocalMap, writeRestoredFile, deleteRestoredFile, roots } from './local.mjs';
-import { resolveCli, exportSessions, importSession, deleteSession, listSessions, listSessionsViaApi, archiveSession, mergeSessionPayloads, mapDirectory } from './sessions.mjs';
 import { protect, unprotect, dpapiAvailable } from './dpapi.mjs';
 import { safePreview, listBackups } from './preview.mjs';
 import { Hydrator } from './downloads.mjs';
@@ -24,6 +22,7 @@ import { mcpAdapter } from './capabilities/adapters/mcp.mjs';
 import { pluginAdapter } from './capabilities/adapters/plugin.mjs';
 import { extensionAdapter } from './capabilities/adapters/extension.mjs';
 import { isLegacyCapabilityKey } from './capabilities/ownership.mjs';
+import { isSessionKey, retireSessionSelection, stripSessionRecords, stripSessionPendingDeletions } from './session-retirement.mjs';
 
 const dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || path.join(process.cwd(), '.data');
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
@@ -31,25 +30,22 @@ const token = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
 const configFile = path.join(dataDir, 'config.json');
 const secretsFile = path.join(dataDir, 'secrets.bin');
 const stateFile = path.join(dataDir, 'baseline.json');
-const cacheDir = path.join(dataDir, 'cache', 'sessions');
 const backupDir = path.join(dataDir, 'backups');
 const zipDir = path.join(dataDir, 'zips');
 const logFile = path.join(dataDir, 'sync.log');
 const serviceStartedAt = Date.now();
 const capabilityStateFile = path.join(dataDir, 'capabilities-state.json');
 
-// 设备本地文件：只属于这台机器，绝不参与同步（含本机绝对路径 / 会话索引）
+// 设备本地/已停用文件：只属于这台机器或由能力层接管，绝不参与旧文件同步
 const LOCAL_ONLY = new Set(['openchamber/sessions-directories.json', 'openchamber/extensions.json']);
 const isLocalOnly = key => LOCAL_ONLY.has(key);
 const IGNORED_KEY = /(^|\/)__pycache__(\/|$)|\.pyc$/i;
 const shouldIgnoreKey = key => isLocalOnly(key) || IGNORED_KEY.test(key);
-// 不在本轮同步范围内的键（比如没有 CLI 时的会话）要同时从台账、本机、远端三侧滤掉，
+// 不在本轮同步范围内的键（已停用的会话域、能力层接管的键、当前未勾选的内容）要同时从台账、本机、远端三侧滤掉，
 // 否则会生成 record 为 null 的空推送项，直接让 /preview 崩掉。
 const outOfScopeKey = key => shouldIgnoreKey(key) || !inScope(key);
 const execFileAsync = promisify(execFile);
 
-// 导出失败缓存：避免失效会话每 15 秒重试一次
-const exportFailures = new Map();
 const FAILURE_TTL = 10 * 60 * 1000;
 // 0.2.9 A3：写入失败缓存（junction 拒绝、文件锁等每轮必挂的键），
 // TTL 内不再进 plan，也不拖慢 more 循环；写入成功即出列。
@@ -64,13 +60,10 @@ const deviceId = createHash('sha256').update(`${process.env.COMPUTERNAME || 'dev
 const defaults = {
   version: 1,
   storage: { type: 'folder', folder: '' },
-  selection: { sessions: true, settings: true, extensions: true, providers: false },
+  selection: { sessions: false, settings: true, extensions: true, providers: false },
   auto: { enabled: true, idleMs: 60000, startupMs: 30000, autoDelete: false },
   directories: {},
-  mapDirectories: [],
-  fallbackDirectory: '',
   rememberKey: true,
-  archiveImported: false,
   deviceLabel: String(os.hostname() || 'this-pc').replace(/[^\p{L}\p{N}_.-]/gu, '-'),
   capabilities: { auto: true },
 };
@@ -84,7 +77,6 @@ let busy = null;
 let job = null;
 let hydrator = null;
 let followUps = 0;
-let warnedNoCli = false;
 let lastChangeAt = 0;
 let signature = '';
 let capJob = null;
@@ -98,13 +90,6 @@ const PASS_BYTES = 60 * 1024 * 1024;
 const PASS_OBJECTS = 48;
 const JOB_LIMIT_MS = 30 * 60 * 1000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-// CLI 解析要扫 PATH，缓 60 秒，避免每个本地键都扫一遍
-let cliCache = { at: 0, value: null };
-function cliPath() {
-  if (Date.now() - cliCache.at > 60_000) cliCache = { at: Date.now(), value: resolveCli(config.cli) };
-  return cliCache.value;
-}
 
 function jobView() {
   if (!job) return null;
@@ -212,9 +197,26 @@ async function saveSecrets() {
   const raw = dpapiAvailable() ? await protect(text) : Buffer.from(text);
   await atomicWrite(secretsFile, raw);
 }
+let configMigrated = false;
 async function loadConfig() {
   const saved = await readJSON(configFile, null);
-  config = { ...defaults, ...(saved || {}), selection: { ...defaults.selection, ...(saved?.selection || {}) }, auto: { ...defaults.auto, ...(saved?.auto || {}) }, capabilities: { ...defaults.capabilities, ...(saved?.capabilities || {}) } };
+  const next = {
+    ...defaults,
+    ...(saved || {}),
+    selection: retireSessionSelection({ ...defaults.selection, ...(saved?.selection || {}) }),
+    auto: { ...defaults.auto, ...(saved?.auto || {}) },
+    capabilities: { ...defaults.capabilities, ...(saved?.capabilities || {}) },
+  };
+  // 会话同步已停用：旧配置里的会话开关、目录映射和会话归档选项在升级时一次清掉。
+  configMigrated = Boolean(saved && (
+    saved.selection?.sessions !== false
+    || 'mapDirectories' in saved
+    || 'fallbackDirectory' in saved
+    || 'archiveImported' in saved
+    || 'cli' in saved
+  ));
+  for (const key of ['mapDirectories', 'fallbackDirectory', 'archiveImported', 'cli']) delete next[key];
+  config = next;
 }
 const saveConfig = () => writeJSON(configFile, config);
 
@@ -245,42 +247,12 @@ function ensureHydrator(store) {
   return hydrator;
 }
 
-let sessionInfo = new Map();
-
 async function localRecords() {
-  const cli = cliPath();
-  let sessions = [];
-  let viaApi = false;
-  if (config.selection.sessions) {
-    if (!cli) {
-      // 2.7.x 起不再随包 opencode-cli：没有可执行文件时整段跳过，
-      // 否则远端会话永远导入失败、台账不推进，每轮白拉几十 MB。
-      if (!warnedNoCli) {
-        warnedNoCli = true;
-        await log('未检测到 OpenCode CLI，本轮跳过会话同步（装好后在扩展配置里填 cli 路径即可恢复）');
-      }
-    } else {
-      try { sessions = await listSessionsViaApi({ cli }); viaApi = true; }
-      catch (e) { await log(`会话列表改为读取索引：${e.message}`); sessions = await listSessions(roots(config.directories).openchamber); }
-      const now = Date.now();
-      for (const [id, value] of exportFailures) if (now - value.at >= FAILURE_TTL) exportFailures.delete(id);
-      const skip = new Set(exportFailures.keys());
-      const { failed, truncated } = await exportSessions({ sessions, cacheDir, cli, changedOnly: true, skip, budget: 30, log: m => log(m) });
-      if (truncated) await log('会话导出分批进行中：本轮已导出 10 个，剩余稍后自动继续');
-      for (const id of failed) exportFailures.set(id, { at: now });
-    }
-  }
-  // 这几类已由能力层接管；旧同步若继续读，会把目标机 MCP 密钥上传到旧同步库。
-  const entries = (await collectFileKeys({ selection: config.selection, directories: config.directories, dataDir })).filter(entry => !isLegacyCapabilityKey(entry.key));
-  const liveSessions = new Set(sessions.map(s => s.id));
-  sessionInfo = new Map(sessions.map(s => [s.id, s]));
+  // 能力层接管的扩展/插件/Skill/MCP 和已停用的会话域都不进入旧文件同步。
+  const entries = (await collectFileKeys({ selection: config.selection, directories: config.directories }))
+    .filter(entry => !isLegacyCapabilityKey(entry.key) && !isSessionKey(entry.key));
   const map = {};
   for (const entry of entries) {
-    if (entry.key.startsWith('sessions/')) {
-      const id = entry.key.slice('sessions/'.length, -5);
-      // 服务端已不存在的会话不再当作本机内容（缓存文件可能残留）
-      if (!liveSessions.has(id)) continue;
-    }
     const cached = hashCache.get(entry.key);
     if (cached && cached.size === entry.size && cached.mtimeMs === entry.updatedAt) { map[entry.key] = cached.record; continue; }
     const rawData = await fs.readFile(entry.file);
@@ -290,11 +262,11 @@ async function localRecords() {
     hashCache.set(entry.key, { size: entry.size, mtimeMs: entry.updatedAt, record });
     map[entry.key] = record;
   }
-  return { map, entries, liveSessions, sessions, viaApi };
+  return { map, entries };
 }
 
 function inScope(key) {
-  if (key.startsWith('sessions/')) return Boolean(config.selection.sessions) && Boolean(cliPath());
+  if (isSessionKey(key)) return false;
   if (isLegacyCapabilityKey(key)) return false;
   if (key.startsWith('extensions/')) return Boolean(config.selection.extensions);
   if (key.startsWith('secrets/')) return Boolean(config.selection.providers);
@@ -302,26 +274,11 @@ function inScope(key) {
   return Boolean(config.selection.settings);
 }
 
-// 会话落地目录：本机存在原路径就落原项目（大小写按磁盘真实值），否则统一落到 chats/跨机同步
-async function realDirectory(dir) {
-  try { return await fs.realpath(dir); } catch { return dir; }
-}
-
-async function sessionTarget(payload) {
-  const original = payload?.info?.location?.directory || '';
-  const mapped = mapDirectory(original, config.mapDirectories) || original;
-  if (mapped && existsSync(mapped)) return realDirectory(mapped);
-  const base = config.fallbackDirectory || path.join(roots(config.directories).openchamber, 'chats');
-  const target = path.join(base, '跨机同步');
-  await fs.mkdir(target, { recursive: true }).catch(() => {});
-  return realDirectory(target);
-}
-
 async function buildEngine() {
   const store = storageOf();
   if (!vault) throw new Error('同步库尚未解锁');
   vault.store = store;
-  const { map, entries, liveSessions } = await localRecords();
+  const { map, entries } = await localRecords();
   const byKey = new Map(entries.map(e => [e.key, e]));
   globalThis.__localIndex = byKey;
   const state = await vault.state();
@@ -336,9 +293,6 @@ async function buildEngine() {
   const local = { ...map };
   for (const key of Object.keys(state.baseline)) {
     if (local[key] || !inScope(key)) continue;
-    if (key.startsWith('sessions/')) {
-      if (liveSessions.has(key.slice(9, -5))) continue;
-    }
     // 只是“本机现在找不到”：标记为待确认，绝不自动生成删除提交
     local[key] = { ...state.baseline[key], deleted: true, updatedAt: Date.now() };
   }
@@ -346,36 +300,16 @@ async function buildEngine() {
     vault,
     hydrator: ensureHydrator(store),
     ignoreKey: outOfScopeKey,
-    mergeSession: (mine, theirs) => mergeSessionPayloads(JSON.parse(mine.toString()), JSON.parse(theirs.toString())),
     readLocal: async () => local,
     readLocalData: async key => {
+      if (isSessionKey(key)) throw new Error('会话同步已停用，不会读取会话缓存');
       const entry = byKey.get(key);
-      if (entry) {
-        const raw = await fs.readFile(entry.file);
-        return key === SETTINGS_KEY ? Buffer.from(projectSettings(raw)) : raw;
-      }
-      if (!key.startsWith('sessions/')) throw new Error(`本机文件已不存在，无法上传：${key}`);
-      return fs.readFile(path.join(cacheDir, key.slice('sessions/'.length)));
+      if (!entry) throw new Error(`本机文件已不存在，无法上传：${key}`);
+      const raw = await fs.readFile(entry.file);
+      return key === SETTINGS_KEY ? Buffer.from(projectSettings(raw)) : raw;
     },
     writeLocal: async (key, data) => {
-      if (key.startsWith('sessions/')) {
-        const payload = JSON.parse(data.toString());
-        const id = payload.info.id;
-        const isNew = !sessionInfo.has(id);
-        const directory = await sessionTarget(payload);
-        const result = await importSession({ payload, directory, cli: cliPath() });
-        if (result.skipped) await log(`会话 ${id} 已存在，跳过导入`);
-        // 缓存保持远端原样：导入不再顺手归档，否则对方会话在主列表里会看不到
-        let cached = payload;
-        if (isNew && config.archiveImported === true) {
-          const stamp = Date.now();
-          await archiveSession({ id, cli: cliPath() }).catch(e => log(`会话 ${id} 归档失败：${e.message}`));
-          cached = { ...payload, info: { ...payload.info, time: { ...(payload.info.time || {}), archived: stamp } } };
-          await log(`会话 ${id} 已导入并放入归档（配置显式开启）`);
-        }
-        await atomicWrite(path.join(cacheDir, `${id}.json`), JSON.stringify(cached));
-        return;
-      }
+      if (isSessionKey(key)) throw new Error('会话同步已停用，不会导入会话');
       await backupFile(key, data);
       if (key === SETTINGS_KEY) {
         // 远端设置只覆盖共享键；项目登记、主目录、令牌保留本机，项目按路径求并集
@@ -391,43 +325,8 @@ async function buildEngine() {
       await writeRestoredFile(key, data, config.directories);
       if (key.startsWith('extensions/')) await ensureExtensionInstalled(key);
     },
-    archiveLocal: async key => {
-      const id = key.slice('sessions/'.length, -5);
-      if (!/^ses_[A-Za-z0-9]+$/.test(id)) throw new Error('会话缓存无效');
-      if (!sessionInfo.has(id)) {
-        await log(`会话 ${id} 已不存在，无需归档，直接清理`);
-        await fs.rm(path.join(cacheDir, `${id}.json`), { force: true });
-        return;
-      }
-      const result = await archiveSession({ id, cli: cliPath() }).catch(e => { log(`会话 ${id} 归档失败：${e.message}`); return { skipped: false }; });
-      const file = path.join(cacheDir, `${id}.json`);
-      const payload = await fs.readFile(file, 'utf8').then(JSON.parse).catch(() => null);
-      if (payload?.info) {
-        payload.info.time = { ...(payload.info.time || {}), archived: payload.info.time?.archived || Date.now() };
-        await atomicWrite(file, JSON.stringify(payload));
-      }
-      await log(result.skipped ? `会话 ${id} 已不存在，忽略归档` : `会话 ${id} 已归档（云端删除）`);
-    },
     deleteLocal: async key => {
-      if (key.startsWith('sessions/')) {
-        const file = path.join(cacheDir, key.slice('sessions/'.length));
-        const cached = await fs.readFile(file).catch(() => null);
-        const payload = cached ? JSON.parse(cached.toString()) : null;
-        const id = payload?.info?.id || key.slice('sessions/'.length, -5);
-        if (!/^ses_[A-Za-z0-9]+$/.test(id)) throw new Error('会话缓存无效');
-        if (!sessionInfo.has(id)) {
-          await log(`会话 ${id} 已不存在，直接清理`);
-          await fs.rm(file, { force: true });
-          return;
-        }
-        const known = sessionInfo.get(id) || (await listSessions(roots(config.directories).openchamber)).find(s => s.id === id);
-        const directory = known?.directory || payload?.info?.location?.directory || await sessionTarget(payload || {});
-        if (!directory) throw new Error(`无法确定会话 ${id} 的所在目录`);
-        await deleteSession({ sessionId: id, directory, cli: cliPath() });
-        await fs.rm(file, { force: true });
-        sessionInfo.delete(id);
-        return;
-      }
+      if (isSessionKey(key)) throw new Error('会话同步已停用，不会删除会话');
       await backupFile(key, null);
       await deleteRestoredFile(key, config.directories);
     },
@@ -499,7 +398,7 @@ async function backupFile(key, incoming) {
   } catch (e) { if (e.code !== 'ENOENT') throw e; }
 }
 
-const KIND_LABELS = { session: '会话', extension: '扩展', plugin: '插件与技能', setting: '设置', credential: '凭据' };
+const KIND_LABELS = { extension: '扩展', plugin: '插件与技能', setting: '设置', credential: '凭据' };
 const SETTING_LABELS = {
   'openchamber/settings.json': 'OpenChamber 设置',
   'openchamber/preferences.json': 'OpenChamber 首选项',
@@ -516,20 +415,11 @@ const SETTING_LABELS = {
 const PLUGIN_DIRS = { agents: '代理', commands: '命令', skills: '技能', plugins: '插件' };
 
 function kindOf(key) {
-  if (key.startsWith('sessions/')) return 'session';
   if (key.startsWith('extensions/')) return 'extension';
   if (key.startsWith('secrets/')) return 'credential';
   if (/^opencode\/(agents|commands|skills|plugins)\//.test(key)) return 'plugin';
   return 'setting';
 }
-
-const shortTime = ms => {
-  if (!ms) return '';
-  const d = new Date(Number(ms));
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = n => String(n).padStart(2, '0');
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-};
 
 let extensionNames = new Map();
 async function loadExtensionNames() {
@@ -543,14 +433,6 @@ async function loadExtensionNames() {
 }
 
 function labelOf(key) {
-  if (key.startsWith('sessions/')) {
-    const id = key.slice('sessions/'.length, -5);
-    const info = sessionInfo.get(id);
-    if (!info) return `会话 ${id}`;
-    const dir = info.directory ? path.basename(info.directory) : '';
-    const state = info.archived ? '（已归档）' : '';
-    return `会话「${info.title || '未命名'}」${state} · ${shortTime(info.updated)}${dir ? ` · ${dir}` : ''}`;
-  }
   if (key.startsWith('extensions/')) {
     const id = key.slice('extensions/'.length).split('/')[0];
     const meta = extensionNames.get(id);
@@ -633,13 +515,17 @@ async function doSync({ autoDelete, conflictChoices, deletionChoices, localDelet
       }
     };
     try {
-      // 上次中断留下的暂缓提交先补进链，再开始本轮
+      // 上次中断留下的暂缓提交先补进链，再开始本轮；旧版留下的会话记录不再提交
       const leftover = await readJSON(pendingCommitFile, null);
-      if (leftover?.records && Object.keys(leftover.records).length) {
-        pendingRecords = leftover.records;
+      const leftoverRecords = stripSessionRecords(leftover?.records);
+      if (Object.keys(leftoverRecords).length) {
+        pendingRecords = leftoverRecords;
         pendingHeads = leftover.heads || null;
         rounds = 0;
         await flushPendingCommit('补上次中断');
+      } else if (leftover?.records && Object.keys(leftover.records).length) {
+        await fs.rm(pendingCommitFile, { force: true });
+        await log('已丢弃旧版遗留的暂缓会话提交');
       }
       // 网盘按需下载可能慢到分钟级，单轮只做一部分就收尾提交，
       // 后续轮次接着做；基线只为真正落地的项推进，中断不丢进度。
@@ -808,25 +694,18 @@ async function state() {
     selection: config.selection,
     auto: config.auto,
     directories: config.directories,
-    mapDirectories: config.mapDirectories,
-    fallbackDirectory: config.fallbackDirectory,
     rememberKey: config.rememberKey,
-    archiveImported: config.archiveImported === true,
     lastSyncAt: stateDoc?.lastSyncAt || 0,
     remoteUpdatedAt: remote || 0,
     localUpdatedAt: stateDoc?.remoteUpdatedAt || 0,
-    pendingDeletions: stateDoc?.pendingDeletions || [],
+    pendingDeletions: stripSessionPendingDeletions(stateDoc?.pendingDeletions),
     lastError,
     lastResult,
     remotePending: (lastResult?.deferred || 0) + (lastResult?.missingCommits || 0),
     busy: Boolean(busy) || Boolean(job?.running),
     job: jobView(),
     downloads: hydrator ? hydrator.summary() : null,
-    sessionsAvailable: Boolean(cliPath()),
     deviceId,
-    cli: cliPath(),
-    sessionCount: config.selection.sessions ? sessionInfo.size : 0,
-    sessionCacheCount: config.selection.sessions ? await fs.readdir(cacheDir).then(rows => rows.filter(n => n.endsWith('.json')).length).catch(() => 0) : 0,
   };
 }
 
@@ -854,13 +733,10 @@ const routes = {
       secrets.storage = { ...(b.storage.secrets || {}) };
       await saveSecrets();
     }
-    if (b.selection) config.selection = { ...config.selection, ...b.selection };
+    if (b.selection) config.selection = retireSessionSelection({ ...config.selection, ...b.selection });
     if (b.auto) config.auto = { ...config.auto, ...b.auto };
     if (b.directories) config.directories = b.directories;
-    if (b.mapDirectories) config.mapDirectories = b.mapDirectories;
-    if (b.fallbackDirectory !== undefined) config.fallbackDirectory = String(b.fallbackDirectory);
     if (b.rememberKey !== undefined) config.rememberKey = Boolean(b.rememberKey);
-    if (b.archiveImported !== undefined) config.archiveImported = Boolean(b.archiveImported);
     if (b.capabilities) config.capabilities = { ...config.capabilities, ...b.capabilities };
     if (b.deviceLabel !== undefined) {
       const label = String(b.deviceLabel).trim();
@@ -886,13 +762,10 @@ const routes = {
     if (config.rememberKey) { secrets.vaultKey = v.key.toString('base64'); await saveSecrets(); }
     return state();
   },
-  'POST /lock': async () => { vault = null; secrets.vaultKey = undefined; capSecretKey = null; delete secrets.capSecretKey; hashCache.clear(); sessionInfo = new Map(); await saveSecrets(); return state(); },
+  'POST /lock': async () => { vault = null; secrets.vaultKey = undefined; capSecretKey = null; delete secrets.capSecretKey; hashCache.clear(); await saveSecrets(); return state(); },
   'POST /config': async b => {
-    if (b.selection) config.selection = { ...config.selection, ...b.selection };
+    if (b.selection) config.selection = retireSessionSelection({ ...config.selection, ...b.selection });
     if (b.auto) config.auto = { ...config.auto, ...b.auto };
-    if (b.mapDirectories) config.mapDirectories = b.mapDirectories;
-    if (b.fallbackDirectory !== undefined) config.fallbackDirectory = String(b.fallbackDirectory);
-    if (b.archiveImported !== undefined) config.archiveImported = Boolean(b.archiveImported);
     if (b.capabilities) config.capabilities = { ...config.capabilities, ...b.capabilities };
     if (b.deviceLabel !== undefined) {
       const label = String(b.deviceLabel).trim();
@@ -935,23 +808,17 @@ const routes = {
     const stateDoc = await vault.state();
     const store = storageOf();
     const missing = [], unreadable = [];
+    let baseline = 0;
     for (const [key, record] of Object.entries(stateDoc.baseline)) {
-      if (isLocalOnly(key) || IGNORED_KEY.test(key) || record?.deleted || !record?.hash) continue;
+      if (isSessionKey(key) || isLocalOnly(key) || IGNORED_KEY.test(key) || record?.deleted || !record?.hash) continue;
+      baseline += 1;
       const objectKey = vault.objectKey(record.hash);
       // 只确认存在，不读内容：读占位对象会触发整包下载
       const present = store.exists ? await store.exists(objectKey).catch(() => false) : Boolean(await store.get(objectKey).catch(() => null));
       if (!present) missing.push(key);
     }
     const { commits } = await vault.loadCommits();
-    const ghosts = [];
-    const cacheFiles = await fs.readdir(cacheDir).catch(() => []);
-    const live = new Set(sessionInfo.size ? [...sessionInfo.keys()] : []);
-    for (const name of cacheFiles) {
-      if (!name.endsWith('.json')) continue;
-      const id = name.slice(0, -5);
-      if (live.size && !live.has(id)) ghosts.push(id);
-    }
-    return { missingObjects: missing, ghostSessions: ghosts, commits: commits.length, baseline: Object.keys(stateDoc.baseline).length };
+    return { missingObjects: missing, ghostSessions: [], commits: commits.length, baseline };
   },
   'POST /repair': async () => {
     if (!vault) throw new Error('请先解锁同步库');
@@ -959,18 +826,7 @@ const routes = {
     startJob('repair', async () => {
       const eng = await buildEngine();
       const report = await eng.repair();
-      // 清理已不存在的会话缓存，避免它们继续被当成同步内容
-      const ghosts = [];
-      if (config.selection.sessions && sessionInfo.size) {
-        for (const name of await fs.readdir(cacheDir).catch(() => [])) {
-          if (!name.endsWith('.json')) continue;
-          const id = name.slice(0, -5);
-          if (sessionInfo.has(id)) continue;
-          await fs.rm(path.join(cacheDir, name), { force: true });
-          ghosts.push(id);
-        }
-      }
-      return { ...report, cleanedCache: ghosts };
+      return { ...report, cleanedCache: [] };
     });
     return { started: true, job: jobView() };
   },
@@ -990,6 +846,7 @@ const routes = {
     const file = await safePath(backupRoot, String(b.file));
     const data = open(vault.key, await fs.readFile(file), 'backup');
     const key = String(b.file).replace(/\.oc$/, '').replaceAll('_', '/');
+    if (isSessionKey(key)) throw new Error('会话同步已停用，不能恢复会话备份');
     await backupFile(key);
     await writeRestoredFile(key, data, config.directories);
     return { ok: true, key };
@@ -1068,12 +925,6 @@ const routes = {
     startJob('sync', () => doSync(b || {}));
     return { started: true, job: jobView() };
   },
-  'POST /sessions/refresh': async () => {
-    const cli = cliPath();
-    if (!cli) throw new Error('未检测到 OpenCode CLI，无法导出会话');
-    const { written } = await exportSessions({ openchamberDir: roots(config.directories).openchamber, cacheDir, cli, log: m => log(m) });
-    return { exported: written.length };
-  },
 };
 
 const server = http.createServer(async (req, res) => {
@@ -1092,6 +943,7 @@ const server = http.createServer(async (req, res) => {
 async function bootstrap() {
   await fs.mkdir(dataDir, { recursive: true });
   await loadConfig();
+  if (configMigrated) await saveConfig();
   await loadSecrets();
   if (secrets.vaultKey) {
     try {
@@ -1118,7 +970,7 @@ capabilityTimer.unref?.();
 async function fingerprint() {
   const r = roots(config.directories);
   const files = [
-    'settings.json', 'preferences.json', 'extensions.json', 'sessions-directories.json',
+    'settings.json', 'preferences.json', 'extensions.json',
     'plugin-switches.json.last-good', 'classification.json', 'routing.json',
   ].map(f => path.join(r.openchamber, f)).concat([
     path.join(r.opencode, 'opencode.json'), path.join(r.opencode, 'config.json'), path.join(r.opencode, 'cli.json'), path.join(r.opencode, 'auth.json'),
@@ -1127,7 +979,7 @@ async function fingerprint() {
   for (const file of files) {
     try { const s = await fs.stat(file); parts.push(`${file}:${s.mtimeMs}:${s.size}`); } catch { parts.push(`${file}:0`); }
   }
-  for (const dir of [path.join(r.openchamber, 'extensions'), path.join(r.opencode, 'agents'), path.join(r.opencode, 'commands'), path.join(r.opencode, 'skills'), path.join(r.opencode, 'plugins'), cacheDir]) {
+  for (const dir of [path.join(r.openchamber, 'extensions'), path.join(r.opencode, 'agents'), path.join(r.opencode, 'commands'), path.join(r.opencode, 'skills'), path.join(r.opencode, 'plugins')]) {
     try { const s = await fs.stat(dir); parts.push(`${dir}:${s.mtimeMs}`); } catch { /* 目录不存在 */ }
   }
   return createHash('sha256').update(parts.join('|')).digest('hex');

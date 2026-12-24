@@ -188,21 +188,21 @@
       <section id="selectionSection">
         <h2>同步内容</h2>
         <div class="checkline">
-          <label class="inline"><input id="selSessions" type="checkbox" /> 聊天会话记录</label>
+          <label class="inline hidden"><input id="selSessions" type="checkbox" disabled /> 聊天会话记录</label>
           <label class="inline"><input id="selSettings" type="checkbox" /> 软件设置</label>
           <label class="inline"><input id="selExtensions" type="checkbox" disabled /> 扩展目录（已改由下方能力同步）</label>
           <label class="inline"><input id="selProviders" type="checkbox" /> 服务商与 API 凭据</label>
         </div>
-        <div class="hint">扩展、插件、Skill 与 MCP 由下方「能力同步」单独部署；这里继续同步会话、通用设置与命令/代理文件。聊天中的图片附件与项目源码不在同步范围。</div>
-        <label>目录映射（每行 <span class="mono">原路径=&gt;新路径</span>，用于另一台机器上恢复会话）
+        <div class="hint">这里只同步通用设置与命令/代理文件；扩展、插件、Skill 与 MCP 由下方「能力同步」单独部署。聊天会话不再跨机同步或导入，查看其他电脑的会话、续聊和远程推进任务请使用 OpenChamber 的机器（Machines）功能。</div>
+        <label class="hidden">目录映射（每行 <span class="mono">原路径=&gt;新路径</span>，用于另一台机器上恢复会话）
           <textarea id="mapDirs" placeholder="D:\Projects\A=>E:\Work\A"></textarea>
         </label>
-        <label>未知目录的会话恢复位置
-          <input id="fallbackDir" type="text" placeholder="例如 C:\Users\你\.config\openchamber\chats" />
+        <label class="hidden">未知目录的会话恢复位置
+          <input id="fallbackDir" type="text" placeholder="已停用" />
         </label>
         <div class="row">
           <button id="saveSelection" class="small">保存内容设置</button>
-          <span id="sessionCount" class="hint"></span>
+          <span id="sessionCount" class="hint hidden"></span>
         </div>
       </section>
 
@@ -211,13 +211,13 @@
         <div class="row">
           <label class="inline"><input id="autoEnabled" type="checkbox" /> 启用自动同步</label>
           <label class="inline"><input id="autoDelete" type="checkbox" /> 自动接受远端删除（不推荐）</label>
-          <label class="inline"><input id="archiveImported" type="checkbox" checked /> 其他设备的新会话放入归档</label>
+          <label class="inline hidden"><input id="archiveImported" type="checkbox" disabled /> 其他设备的新会话放入归档</label>
         </div>
         <div class="row">
           <label class="grow">本机修改后等待（秒）<input id="idleSec" type="number" min="15" max="3600" /></label>
           <label class="grow">软件启动后等待（秒）<input id="startupSec" type="number" min="5" max="3600" /></label>
         </div>
-        <div class="hint">删除动作默认只在“检查差异”中提示，不自动执行；会话冲突会自动按消息并集合并。</div>
+        <div class="hint">删除动作默认只在“检查差异”中提示，不自动执行。会话已停止同步，旧会话删除提示不会再影响本机会话库。</div>
         <div class="row"><button id="saveAuto" class="small">保存自动同步</button></div>
       </section>
 
